@@ -1,0 +1,95 @@
+# Base packages baked into the golden Raspberry Pi (arm64) root — the rpi fleet's answer
+# to golden-packages.list.
+#
+# What DIFFERS from the amd64 list, and why:
+#   * NO kernel lines: linux-image-rpi-v8 / linux-headers-rpi-v8 come from
+#     archive.raspberrypi.com, which does not exist as an apt source yet when
+#     mmdebstrap --include runs. golden-customize.sh adds the source and installs the
+#     kernel FIRST, so zfs-dkms below compiles against the rpi-v8 headers afterwards.
+#   * NO grub-*, shim-signed, efibootmgr: BOOT_MODE=rpi boots via the stock Pi EEPROM
+#     firmware (kernel8.img from FAT partition 1) — there is no GRUB on these machines.
+#   * NO mdadm, gdisk: rpi is CLASS=mini/TOPOLOGY=single only (validated by zfs-stamp),
+#     and the stamp partitions with sfdisk (util-linux), not sgdisk.
+#   * raspi-firmware / rpi-eeprom / firmware-brcm80211 are also installed by
+#     golden-customize.sh (raspi archive; firmware-brcm80211's current build lives there).
+#
+# Everything else is identical to golden-packages.list: same ZFS/DKMS chain (ZFS pinned
+# to trixie-backports by golden-customize.sh — one build source for the whole fleet),
+# same encryption stack (CRYPT is a profile flag on rpi too), same services.
+#
+# One package per line. Blank lines and #-comments are stripped when this list is passed to
+# mmdebstrap --include.
+
+# --- kernel: installed by golden-customize.sh from the raspi archive (see header) ---
+# linux-image-rpi-v8 + linux-headers-rpi-v8
+
+# --- ZFS build chain: Debian ships no prebuilt zfs.ko, so DKMS compiles it ---
+dkms
+build-essential
+
+# --- storage / boot ---
+# dosfstools is REQUIRED on the target, not just on the stamping host: fstab's
+# /boot/firmware entry carries fsck pass 2, and systemd-fsck shells out to fsck.fat.
+dosfstools
+initramfs-tools
+zstd
+
+# --- encryption and remote unlock ---
+cryptsetup
+cryptsetup-initramfs
+dropbear-initramfs
+# TPM2 and Tang auto-unlock (research/tpm-unlock.md, research/tang-deployment.md):
+# clevis ships the tang/sss pins and pulls curl/jose/luksmeta; clevis-luks adds
+# cryptsetup-bin/jq; clevis-initramfs hooks initramfs-tools on trixie. The binding
+# itself is done per machine at enrollment time.
+clevis
+clevis-luks
+clevis-tpm2
+clevis-initramfs
+# setupcon/console font and keymap in the initramfs and on the console. Without it every
+# boot prints "setupcon is missing" — and worse, the LUKS passphrase prompt runs on a
+# default keymap, which matters with non-US keyboards.
+console-setup
+# NOT optional, even though `systemd` only Recommends it and --variant=important drops
+# Recommends. Without it there is no systemd-cryptsetup-generator, and Debian MASKS the legacy
+# cryptdisks.service / cryptdisks-early.service (both are symlinks to /dev/null), so /etc/crypttab
+# would be completely inert at boot: the ephemeral swap device never appears and every boot then
+# stalls ~90s on `dev-mapper-swap.device` before swap.target fails. Measured: login prompt at
+# t=112s without it, t=24s with it.
+systemd-cryptsetup
+
+# --- memory: zram is the rpi DEFAULT (profiles/rpi4-usb.conf), zswap stays available ---
+systemd-zram-generator
+
+# --- hardware monitoring ---
+lm-sensors
+
+# --- time ---
+# The Pi 4 has NO battery-backed RTC: without these the clock is frozen at image-build time
+# after every boot (observed on the first stamped Pi: timedatectl showed the build date,
+# `NTP service: n/a`). timesyncd corrects it once the network is up; fake-hwclock restores
+# the last-known time at boot so fsck/TLS/cron see sane timestamps in the gap. load only
+# moves the clock forwards, so it never fights a future NTP answer.
+systemd-timesyncd
+fake-hwclock
+
+# --- system / operations ---
+systemd
+systemd-resolved
+# Needed by zfs-stamp.sh stage_user (usermod -aG sudo): without the package there
+# is no sudo group and the stamp fails loudly.
+sudo
+openssh-server
+unattended-upgrades
+apt-listchanges
+ca-certificates
+curl
+rsync
+locales
+tzdata
+less
+vim-tiny
+bash-completion
+# Operator tooling on every machine: process viewer and "did you mean" handler.
+htop
+command-not-found

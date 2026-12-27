@@ -6,6 +6,8 @@
 #   1. live-build needs to create loop devices and mount filesystems to assemble the ISO.
 #   2. mmdebstrap/live-build run inside a Debian container, so container privileges matter.
 # This script checks both up front. Run it before building anything.
+# It also checks qemu binfmt — the third late failure, needed by --arch=arm64 (the Pi fleet),
+# where every mmdebstrap chroot command runs arm64 binaries through binfmt.
 #
 #   ./build/verify-host.sh
 #
@@ -62,6 +64,23 @@ elif have systemd-nspawn; then
   warn "only systemd-nspawn found; workable but Docker/Podman is the happier path"
 else
   fail "no container runtime found (docker, podman or systemd-nspawn)"
+fi
+
+# ------------------------------------------------------------------------ qemu binfmt (arm64)
+
+section "qemu binfmt (arm64 cross-build — build-golden --arch=arm64)"
+# Without binfmt, build-golden.sh --arch=arm64 dies in preflight: mmdebstrap cannot run a
+# single arm64 binary (dpkg, apt postinsts, DKMS) without it. The F flag (interpreter opened
+# at registration) is what makes it work inside chroots AND docker containers alike.
+BINFMT="/proc/sys/fs/binfmt_misc/qemu-aarch64"
+if [[ ! -e "$BINFMT" ]]; then
+  fail "no qemu-aarch64 binfmt — arm64 builds impossible (Arch: pacman -S qemu-user-binfmt && systemctl start systemd-binfmt)"
+elif head -1 "$BINFMT" 2>/dev/null | grep -q disabled; then
+  fail "qemu-aarch64 binfmt registered but disabled — enable with: echo 1 > $BINFMT"
+elif grep -q '^flags:.*F' "$BINFMT" 2>/dev/null; then
+  pass "qemu-aarch64 binfmt enabled with F flag (works inside chroots and containers)"
+else
+  warn "qemu-aarch64 binfmt enabled but NO F flag — needs qemu-aarch64-static present inside every chroot/container (install qemu-user-static there)"
 fi
 
 # --------------------------------------------------------------------------- loop devices

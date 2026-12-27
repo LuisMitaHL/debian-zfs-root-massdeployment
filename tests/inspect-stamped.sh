@@ -63,11 +63,14 @@ done
 [[ -n "$LUKS_PART" ]] || { echo "no LUKS partition found on $LOOP"; exit 1; }
 
 say "LUKS header ($LUKS_PART)"
-cryptsetup luksDump "$LUKS_PART" 2>/dev/null | grep -E "Version|UUID|Label|PBKDF|Cipher|Key|Sector" | head -8
+# Data-segment fields are the active volume cipher/sector.
+cryptsetup luksDump "$LUKS_PART" 2>/dev/null \
+  | grep -E "^(Version|UUID|Label)|^[[:space:]]+(cipher|sector):" | head -8
 
 say "opening container with $KEY"
 cryptsetup open --key-file "$KEY" "$LUKS_PART" zfs0 || { echo "unlock FAILED"; exit 1; }
 echo "opened (key file works)"
+cryptsetup status zfs0 2>/dev/null | grep -E "cipher:|key size:|sector size:"
 
 say "importing $POOL (no mounts)"
 zpool import -N -f "$POOL" || { echo "import FAILED"; exit 1; }

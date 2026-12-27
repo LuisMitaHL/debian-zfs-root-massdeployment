@@ -1,5 +1,5 @@
 ========================================================================
- Debian 13 root-on-ZFS  --  installer medium
+ Debian 13 root-on-ZFS  --  installer medium (x86_64 only)
 ========================================================================
 
 You are looking at the root of the installer ISO. You almost certainly do
@@ -7,6 +7,12 @@ not want to boot this directly on a machine you care about: the ISO boots a
 live Debian environment whose only purpose is to run the stamping script that
 writes a prebuilt ZFS root onto the target's disks. Everything on those disks
 is destroyed.
+
+This medium is for x86_64 machines (UEFI or legacy BIOS) only. It cannot boot
+on a Raspberry Pi — Pi firmware does not boot ISO images — and rpi profiles
+are not included. To deploy a Raspberry Pi rootfs, use an already-booted
+64-bit (aarch64) Pi with the arm64 golden stream; see README.md in the source
+repository.
 
 The full design is in DESIGN.md in the source repository.
 
@@ -18,17 +24,19 @@ a second partition (or a second USB stick) holding
 
     rpool.stream.zst   the golden ZFS root, from `zfs send`
     boot.tar.zst       the matching kernel + initramfs for the ext4 /boot
-    <host>.conf        a profile for each machine you are stamping
+    <host>.conf        a hardware/storage profile (disks, topology, firmware, crypto)
+    <host>.seed        per-machine settings (hostname, network, user/keys, unlock key)
 
 Nothing is downloaded at install time, so without the carrier the installer
 cannot do anything useful. The golden image is kept separate from the ISO on
 purpose: refreshing the golden image must not mean rebuilding the ISO.
 
-Expected carrier layout (this is what the profiles default to):
+Expected carrier layout (this is what the profiles/seeds default to):
 
     /media/carrier/rpool.stream.zst
     /media/carrier/boot.tar.zst
     /media/carrier/<host>.conf
+    /media/carrier/<host>.seed
     /media/carrier/luks.key           (optional, only for unattended runs)
     /media/carrier/authorized_keys    (public key for remote initramfs unlock)
 
@@ -45,29 +53,58 @@ QUICK START
 
    sshd is already running; the password stops working at reboot.
 
-2. Plug in the carrier and mount it (autodetected by label):
+2. Boot the target machine from this medium (UEFI or legacy BIOS), then plug in
+   the carrier USB stick. The interactive installer below scans all USB/removable
+   devices, lists them, and mounts the one containing rpool.stream.zst and
+   boot.tar.zst (preferring label CARRIER). If it is not plugged in yet, the
+   script prompts you to connect it and press Enter to rescan. To mount it
+   manually instead (autodetected by label):
 
        sudo /root/mount-carrier.sh
 
-3. Look at what it proposes to do. THIS IS A DRY RUN BY DEFAULT and writes
-   nothing:
+3. In the live user's home directory you have an interactive installer and
+   a seed template:
 
-       sudo /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/<host>.conf
+       /home/user/zfs-install.sh
+       /home/user/install.seed
+
+   Edit `~/install.seed` with your defaults (or copy a seed from the carrier),
+   then run `/home/user/zfs-install.sh`. It reads the seed as placeholder data
+   and interactively asks for hostname, serial console, network configuration,
+   login user/keys, dropbear unlock key, target disks (marked from
+   /dev/disk/by-id; it derives single/RAID immediately), BIOS/UEFI mode, and
+   encryption choices. It detects AES CPU support and suggests AES-XTS or
+   Adiantum (xchacha12,aes-adiantum-plain64), asks LUKS sector size
+   (auto/512/4096), swap policy and cipher, then writes a clean profile.conf
+   and seed.conf under ~/zfs-install/ and runs the stamp for you.
+
+   `--dry-run` generates the files and shows the command without writing to
+   disks; `--seed FILE` selects another seed; `--output-dir DIR` changes where
+   the generated profile/seed are saved.
+
+   To do it manually instead, inspect the plan first. THIS IS A DRY RUN BY
+   DEFAULT and writes nothing:
+
+       sudo /usr/local/sbin/zfs-stamp.sh \
+         --profile /media/carrier/<host>.conf \
+         --seed /media/carrier/<host>.seed
 
    Read the plan it prints: disks, topology, firmware mode, encryption, swap.
    The machine's disk serial numbers must match the DISKS list in the profile.
    Tip: `sudo /root/pick-disks.sh /media/carrier/<host>.conf` picks the target
-   disks from /dev/disk/by-id and writes them into the profile, so hostname and
-   IP are the only things left to edit by hand.
+   disks from /dev/disk/by-id and writes them into the profile, so only the
+   seed's hostname and network remain to edit by hand.
 
-4. Do it for real:
+4. Do it for real (the interactive script already does this for you):
 
-       sudo /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/<host>.conf --apply --yes
+       sudo /usr/local/sbin/zfs-stamp.sh \
+         --profile /media/carrier/<host>.conf \
+         --seed /media/carrier/<host>.seed --apply --yes
 
 5. Reboot the machine and remove this medium.
 
    The target asks for the LUKS passphrase -- on a monitor, or on the serial
-   console if the profile sets SERIAL_CONSOLE. If the profile sets
+   console if the seed sets SERIAL_CONSOLE. If the seed sets
    DROPBEAR_AUTHORIZED_KEYS you can instead SSH into the initramfs (port 2222)
    and run `cryptroot-unlock`:
 
@@ -75,6 +112,9 @@ QUICK START
 
    The machine then seals its own identity (machine-id,
    SSH host keys, dropbear host keys, /etc/hostid) and reboots once more.
+   The installed system comes with Incus preinstalled from the official
+   Zabbly repository (https://github.com/zabbly/incus), with that repository's
+   origin allowed in unattended-upgrades.
 
 
 SAFETY
@@ -88,13 +128,15 @@ SAFETY
   unlock the pool, crypttab keyed by UUID, ...). If it says
   "target verification FAILED", the machine would not have booted -- read the
   warnings above it rather than rebooting.
-* A profile is SOURCED AS SHELL by the stamping script. Only use profiles you
-  wrote yourself or trust completely.
+* A profile or seed is SOURCED AS SHELL by the stamping script. Only use files
+  you wrote yourself or trust completely.
+* When `--seed` is used, per-machine settings (hostname, network, user, keys,
+  LUKS keyfile) are rejected inside the profile; they belong in the seed.
 
 
 IF SOMETHING GOES WRONG
 ------------------------------------------------------------------------
-Boot logs and the LUKS prompt go to the serial console when the profile sets
+Boot logs and the LUKS prompt go to the serial console when the seed sets
 SERIAL_CONSOLE (e.g. "ttyS0,115200"). On a machine with no serial port, or if
 you never see the prompt, check that the profile has it set and that
 /boot/grub/grub.cfg inside the stamped root carries console=ttyS0.

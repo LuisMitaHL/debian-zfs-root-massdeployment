@@ -28,6 +28,27 @@ if [[ -d /var/lib/dbus ]]; then
   ln -sf /etc/machine-id /var/lib/dbus/machine-id
 fi
 
+# --------------------------------------------------------------------- persistent journal
+# journald (Storage=auto) persists ONLY into /var/log/journal/<machine-id>. PID1 generates a
+# fresh id at boot before this script runs, journald creates its directory under THAT id,
+# and the id rewritten above then differs — journald keeps nothing on disk (runtime journal
+# only), so `journalctl -b` / `--list-boots` find no boots after reboot. Observed on the
+# first stamped Pi: dir 6661cc23… vs machine-id 4005aef2…, "No journal files were found".
+# Re-home the directory on the sealed id, drop stale ones, let tmpfiles fix ownership/mode;
+# journald notices the new directory via inotify (no restart needed).
+if [[ -d /var/log/journal ]]; then
+  new_id="$(cat /etc/machine-id)"
+  log "re-homing persistent journal to /var/log/journal/$new_id"
+  for d in /var/log/journal/*; do
+    [[ -e "$d" ]] || continue
+    if [[ "$(basename "$d")" != "$new_id" ]]; then
+      rm -rf "$d"
+    fi
+  done
+  mkdir -p "/var/log/journal/$new_id"
+  systemd-tmpfiles --create --prefix /var/log/journal || true
+fi
+
 # --------------------------------------------------------------------- SSH host keys
 log "regenerating OpenSSH host keys"
 rm -f /etc/ssh/ssh_host_*

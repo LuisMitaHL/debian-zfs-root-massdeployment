@@ -25,6 +25,14 @@ printf '%s' "$PW" > "$PW_FILE"
 # The live medium is ephemeral; the console banner reads this file as the live user.
 chmod 0644 "$PW_FILE"
 
+# live-build copies includes.chroot with root ownership (rsync --chown=0:0 or
+# tar --no-same-owner), so hand the installer script and seed to the live user here.
+if [ -d /home/user ]; then
+  chown 1000:1000 /home/user /home/user/zfs-install.sh /home/user/install.seed 2>/dev/null || true
+  [ -f /home/user/zfs-install.sh ] && chmod 0755 /home/user/zfs-install.sh
+  [ -f /home/user/install.seed ] && chmod 0644 /home/user/install.seed
+fi
+
 # sshd is enabled at build time; make sure it is actually up (belt and braces for
 # live-boot service ordering).
 if command -v systemctl > /dev/null 2>&1; then

@@ -31,6 +31,14 @@ zstd
 cryptsetup
 cryptsetup-initramfs
 dropbear-initramfs
+# TPM2 and Tang auto-unlock (research/tpm-unlock.md, research/tang-deployment.md):
+# clevis ships the tang/sss pins and pulls curl/jose/luksmeta; clevis-luks adds
+# cryptsetup-bin/jq; clevis-initramfs hooks initramfs-tools on trixie. The binding
+# itself is done per machine at enrollment time.
+clevis
+clevis-luks
+clevis-tpm2
+clevis-initramfs
 # setupcon/console font and keymap in the initramfs and on the console. Without it every
 # boot prints "setupcon is missing" — and worse, the LUKS passphrase prompt runs on a
 # default keymap, which matters with non-US keyboards.
@@ -55,6 +63,17 @@ systemd-zram-generator
 # `sensors` readout for temps/fans/voltages (one-operator fleet, headless machines).
 # No daemon, no config: drivers autoload and `sensors` reads what the kernel exposes.
 lm-sensors
+
+# --- time ---
+# systemd-timesyncd: without an NTP client the clock is whatever the last boot left — wrong
+# clock breaks TLS, apt, cron ordering and journal timestamps. It is a separate package; the
+# --variant=important bootstrap never pulls it in. Debian's built-in defaults (debian pool)
+# work with no config — verified against reference machine diana.
+# fake-hwclock: saves time hourly/at shutdown, restores it at boot. `load` moves the clock
+# only FORWARDS unless forced, so on machines with a working RTC it is a no-op, and on
+# RTC-less hardware (Raspberry Pi fleet) it is the only sane clock until NTP answers.
+systemd-timesyncd
+fake-hwclock
 
 # --- system / operations ---
 systemd

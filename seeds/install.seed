@@ -1,0 +1,37 @@
+# Per-machine seed for zfs-install.sh / zfs-stamp.sh.
+#
+# Copy this file to /home/user/install.seed (or pass --seed FILE) and edit the
+# placeholders for the machine you are about to install. The interactive
+# installer reads these values as defaults and asks for everything else.
+#
+# This file is sourced as shell. It must contain ONLY per-machine settings:
+# hostname, network, serial console, login user/keys, dropbear unlock key and
+# optional LUKS keyfile. Disk layout and encryption policy belong in a profile.
+
+HOSTNAME="debian-zfs"
+
+# Network: dhcp, or static with IPV4/CIDR/GATEWAY/DNS.
+ADDRESS="dhcp"
+IPV4=""
+CIDR=""
+GATEWAY=""
+DNS=""
+
+# Serial console, e.g. "ttyS0,115200". Empty = VGA/monitor only.
+SERIAL_CONSOLE=""
+
+# Login user with sudo. Empty USERNAME = root-only.
+USERNAME="admin"
+# Password hash (not plaintext): generate with `openssl passwd -6`.
+# Single-quote the hash because it contains '$' characters.
+USER_PASSWORD_HASH=""
+# Paths to public-key files, e.g. /media/carrier/authorized_keys.
+USER_AUTHORIZED_KEYS=""
+USER_SHELL="/bin/bash"
+
+# Public key file accepted by dropbear in the initramfs (port 2222).
+DROPBEAR_AUTHORIZED_KEYS=""
+
+# Optional non-interactive LUKS keyfile. Leave empty to be prompted for a
+# passphrase by zfs-install.sh (which writes a temporary 0600 keyfile).
+LUKS_KEYFILE=""

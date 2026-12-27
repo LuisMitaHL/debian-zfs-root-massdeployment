@@ -6,9 +6,14 @@
 # as $1 and run outside the chroot, others offer in-chroot hook variants.
 #
 # Responsibilities:
+#   0. detect target arch; on arm64 add the Raspberry Pi OS archive, pin ZFS to
+#      trixie-backports, and install the rpi-v8 kernel + firmware blobs BEFORE ZFS/DKMS
 #   1. add trixie-backports, install ZFS from it
 #   2. write the full APT sources (trixie + security + updates, all components)
-#   3. disable hibernation unconditionally (DESIGN.md §8.1)
+#   3. add the Zabbly Incus repository, install incus, and allow its origin in
+#      unattended-upgrades
+#   3a. disable hibernation unconditionally (DESIGN.md §8.1)
+#   3b. sysctl tuning: fq + bbr + kernel.panic
 #   4. install the identity-sealing unit (DESIGN.md §11)
 #   5. enable the services the design depends on
 #   6. generate the es_BO.UTF-8 locale and make it the default
@@ -17,6 +22,13 @@ set -eu
 
 TARGET="$1"
 ROOT="chroot $TARGET"
+# Original /etc/resolv.conf of the image, stashed before the build resolver replaces it and
+# restored as the LAST step of this hook: Debian 13 ships a systemd-resolved stub SYMLINK
+# (/run/systemd/resolve/stub-resolv.conf — empty /run in a chroot, so it is unreadable
+# during the build), and a stamped machine MUST get that symlink back or DNS dies on
+# first boot (nothing listens on whatever nameserver the build chroot used).
+RESOLV_LINK=""
+RESOLV_ORIG=""
 
 echo "==> golden-customize: adding trixie-backports"
 cat > "$TARGET/etc/apt/sources.list.d/backports.list" <<'EOF'
@@ -42,14 +54,122 @@ Components: main contrib non-free non-free-firmware
 Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 EOF
 
-# The build host must resolve DNS for apt; a container on Arch may need this.
-cp /etc/resolv.conf "$TARGET/etc/resolv.conf" 2>/dev/null || true
+# The build chroot must resolve DNS for apt and for keyring downloads. Debian 13 ships
+# /etc/resolv.conf as a systemd-resolved stub SYMLINK, which is unreadable inside the
+# chroot (nothing listens on /run/systemd/resolve/stub-resolv.conf until boot). Stash the
+# original for restoration at the end, and install a real file for the build.
+RESOLV_LINK="$(readlink "$TARGET/etc/resolv.conf" 2>/dev/null || true)"
+RESOLV_ORIG="$(cat "$TARGET/etc/resolv.conf" 2>/dev/null || true)"
+rm -f "$TARGET/etc/resolv.conf"
+if ! cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf" 2>/dev/null \
+   || ! grep -q '^nameserver' "$TARGET/etc/resolv.conf" 2>/dev/null; then
+  printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > "$TARGET/etc/resolv.conf"
+fi
+
+# ------------------------------------------------------------- arm64 (Raspberry Pi) branch
+# The same hook serves both fleets. arm64 needs the Raspberry Pi OS archive BEFORE
+# anything kernel-related: linux-image-rpi-v8/linux-headers-rpi-v8 do not exist in Debian
+# at all, and rpi-eeprom is raspi-archive-only (verified against the reference machine's
+# apt policy; raspi's raspi-firmware and firmware-brcm80211 builds are simply current,
+# while Debian's are years old). Everything raspi-dependent is installed HERE because
+# mmdebstrap's --include runs before this hook — no raspi source exists that early.
+TARGET_ARCH="$($ROOT dpkg --print-architecture 2>/dev/null || echo amd64)"
+echo "==> golden-customize: target architecture: $TARGET_ARCH"
+
+if [ "$TARGET_ARCH" = "arm64" ]; then
+  echo "==> arm64: adding archive.raspberrypi.com (rpi kernel, firmware blobs, EEPROM tools)"
+  # Keyring: fetched by the TARGET's curl (curl + ca-certificates are in
+  # golden-packages.arm64.list, installed before this hook runs). Paths are inside the
+  # chroot because curl itself runs there. Retries: a resolver blip must not cost a
+  # whole bootstrap.
+  #
+  # The key is NOT at the repo root — archive.raspberrypi.com/debian/*.gpg all 404
+  # (verified against live Pi diana: its keyring comes from package
+  # raspberrypi-archive-keyring, file /usr/share/keyrings/raspberrypi-archive-keyring.pgp).
+  # Bootstrap exactly the way that package does: newest *_all.deb from the repo's OWN
+  # pool, extracted with dpkg-deb (dpkg is essential — always in the chroot).
+  KR_POOL="https://archive.raspberrypi.com/debian/pool/main/r/raspberrypi-archive-keyring"
+  KR_DEB="$($ROOT curl -fsSL --retry 3 --retry-delay 2 "$KR_POOL/" \
+    | grep -oE 'raspberrypi-archive-keyring_[^"<>]*_all\.deb' | sort -Vu | tail -1)"
+  test -n "$KR_DEB" || { echo "golden-customize: FATAL: no keyring .deb found in $KR_POOL/" >&2; exit 1; }
+  echo "==> arm64: keyring from $KR_DEB"
+  $ROOT curl -fsSL --retry 3 --retry-delay 2 "$KR_POOL/$KR_DEB" -o /tmp/kr.deb
+  $ROOT sh -c 'dpkg-deb -x /tmp/kr.deb /tmp/kr
+    install -D -m 0644 /tmp/kr/usr/share/keyrings/raspberrypi-archive-keyring.pgp \
+      /usr/share/keyrings/raspberrypi-archive-keyring.gpg
+    rm -rf /tmp/kr /tmp/kr.deb'
+  cat > "$TARGET/etc/apt/sources.list.d/raspi.sources" <<'EOF'
+Types: deb
+URIs: http://archive.raspberrypi.com/debian/
+Suites: trixie
+Components: main
+Signed-By: /usr/share/keyrings/raspberrypi-archive-keyring.gpg
+EOF
+
+  # ZFS source invariant (DESIGN.md §6: one ZFS build source per fleet): the raspi archive
+  # ships its own zfs-dkms (~bpo13+0~rpt1) at default priority 500, which beats
+  # trixie-backports' 100 on every apt run — on the reference machine this had already
+  # flipped apt's Candidate from the installed backports build to the raspi build. Pin
+  # the raspi origin DOWN and backports UP: ZFS comes from trixie-backports on arm64
+  # exactly as on amd64; kernel/firmware still come from the raspi archive.
+  cat > "$TARGET/etc/apt/preferences.d/zz-zfs-source" <<'EOF'
+Package: zfs* libzfs* libnvpair* libuutil* libzpool* spl*
+Pin: origin "archive.raspberrypi.com"
+Pin-Priority: 100
+
+Package: zfs* libzfs* libnvpair* libuutil* libzpool* spl*
+Pin: release a=trixie-backports
+Pin-Priority: 990
+EOF
+
+  echo "==> arm64: installing the rpi-v8 kernel + headers (DKMS build target) and firmware"
+  # The kernel MUST be installed before the zfs-dkms install below: DKMS compiles against
+  # the installed kernel's headers at package-install time. Under qemu binfmt that compile
+  # takes tens of minutes — slow, not hung.
+  $ROOT apt-get update
+  $ROOT env DEBIAN_FRONTEND=noninteractive \
+    apt-get install -y --no-install-recommends \
+      linux-image-rpi-v8 linux-headers-rpi-v8 \
+      raspi-firmware rpi-eeprom firmware-brcm80211
+fi
+
+echo "==> golden-customize: adding Zabbly Incus repository"
+# Official Incus stable repository: https://github.com/zabbly/incus
+# Key: https://pkgs.zabbly.com/key.asc (ASCII-armored, used directly by Signed-By).
+mkdir -p "$TARGET/etc/apt/keyrings"
+$ROOT curl -fsSL --retry 3 --retry-delay 2 https://pkgs.zabbly.com/key.asc -o /tmp/zabbly.asc
+$ROOT sh -c 'install -D -m 0644 /tmp/zabbly.asc /etc/apt/keyrings/zabbly.asc && rm -f /tmp/zabbly.asc'
+cat > "$TARGET/etc/apt/sources.list.d/zabbly-incus.sources" <<'EOF'
+Types: deb
+URIs: https://pkgs.zabbly.com/incus/stable
+Suites: trixie
+Components: main
+Architectures: amd64 arm64
+Signed-By: /etc/apt/keyrings/zabbly.asc
+EOF
 
 echo "==> golden-customize: installing ZFS from trixie-backports (DKMS builds against 6.12)"
 $ROOT apt-get update
 $ROOT env DEBIAN_FRONTEND=noninteractive \
   apt-get install -y --no-install-recommends -t trixie-backports \
     zfsutils-linux zfs-initramfs zfs-zed zfs-dkms
+
+echo "==> golden-customize: installing Incus from the Zabbly repository"
+$ROOT env DEBIAN_FRONTEND=noninteractive \
+  apt-get install -y --no-install-recommends incus
+
+echo "==> golden-customize: allowing Zabbly Incus upgrades in unattended-upgrades"
+cat > "$TARGET/etc/apt/apt.conf.d/60unattended-upgrades-zabbly" <<'EOF'
+// Upgrades from the official Zabbly Incus repository are security/bugfix updates for the
+// preinstalled incus stack and should be applied with the normal unattended-upgrades run.
+Unattended-Upgrade::Origins-Pattern {
+    "origin=pkgs.zabbly.com,label=incus-stable,codename=trixie";
+};
+EOF
+cat > "$TARGET/etc/apt/apt.conf.d/20auto-upgrades" <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
 
 echo "==> golden-customize: verifying the module was actually built"
 # DKMS installs to lib/modules/<kver>/updates/dkms/, NOT the in-tree kernel/zfs/ path.
@@ -70,6 +190,17 @@ cat > "$TARGET/etc/systemd/sleep.conf.d/10-no-hibernate.conf" <<'EOF'
 AllowHibernation=no
 AllowHybridSleep=no
 AllowSuspendThenHibernate=no
+EOF
+
+echo "==> golden-customize: sysctl tuning"
+mkdir -p "$TARGET/etc/sysctl.d"
+# fq + bbr: low-latency network scheduling and congestion control.
+# kernel.panic=10: reboot 10 s after a kernel panic instead of hanging forever
+# (an unattended server should come back on its own).
+cat > "$TARGET/etc/sysctl.d/99-custom.conf" <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+kernel.panic = 10
 EOF
 
 echo "==> golden-customize: kernel command line"
@@ -150,6 +281,11 @@ $ROOT systemctl enable zfs-import-cache.service zfs-mount.service zfs-zed.servic
 $ROOT systemctl enable zfs-stamp-seal.service
 $ROOT systemctl enable systemd-networkd.service || true
 $ROOT systemctl enable unattended-upgrades.service || true
+# Time: timesyncd keeps the clock right (Debian pool defaults need no config); fake-hwclock
+# covers the RTC-less gap at boot (Pi fleet has no battery clock at all). NO `|| true` here:
+# a missing unit would silently recreate the frozen-clock bug this fixes — fail the build.
+$ROOT systemctl enable systemd-timesyncd.service
+$ROOT systemctl enable fake-hwclock-load.service fake-hwclock-save.timer
 $ROOT systemctl set-default multi-user.target
 
 echo "==> golden-customize: identity must NOT be baked in"
@@ -158,5 +294,27 @@ rm -f "$TARGET/etc/ssh/ssh_host_"*
 rm -f "$TARGET/etc/dropbear/dropbear_"*_host_key
 rm -f "$TARGET/etc/dropbear/initramfs/dropbear_"*_host_key
 rm -f "$TARGET/etc/hostid"
+# Build-time journal output must not travel to stamped machines (keep the directory itself:
+# tmpfiles.d creates /var/log/journal with mode 2755 root:systemd-journal, and journald's
+# Storage=auto persists only while that directory exists).
+rm -rf "$TARGET/var/log/journal/"* 2>/dev/null || true
+
+# Restore the image's ORIGINAL /etc/resolv.conf (stashed above). Every apt run in this hook —
+# kernel install, ZFS install, Incus install — happens BEFORE this line, with the working
+# build-time resolver; the shipped image goes back to Debian's convention (stub symlink,
+# or its original file) so first-boot DNS works on real hardware.
+if [ -n "$RESOLV_LINK" ]; then
+  echo "==> golden-customize: restoring /etc/resolv.conf (stub symlink $RESOLV_LINK)"
+  rm -f "$TARGET/etc/resolv.conf"
+  ln -s "$RESOLV_LINK" "$TARGET/etc/resolv.conf"
+elif [ -n "$RESOLV_ORIG" ]; then
+  echo "==> golden-customize: restoring original /etc/resolv.conf"
+  rm -f "$TARGET/etc/resolv.conf"
+  printf '%s\n' "$RESOLV_ORIG" > "$TARGET/etc/resolv.conf"
+else
+  echo "==> golden-customize: restoring Debian stub /etc/resolv.conf symlink"
+  rm -f "$TARGET/etc/resolv.conf"
+  ln -s /run/systemd/resolve/stub-resolv.conf "$TARGET/etc/resolv.conf"
+fi
 
 echo "==> golden-customize: done"

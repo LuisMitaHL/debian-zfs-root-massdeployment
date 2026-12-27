@@ -13,7 +13,7 @@
 # BIOS, not UEFI, on purpose: no OVMF, no NVRAM, no vars.fd, and — unlike UEFI in this VM —
 # SeaBIOS has never dropped into a firmware shell mid-test.
 #
-# The stamped profile MUST set SERIAL_CONSOLE (e.g. "ttyS0,115200"). Without it the kernel
+# The stamped seed MUST set SERIAL_CONSOLE (e.g. "ttyS0,115200"). Without it the kernel
 # never writes to ttyS0, the whole boot is invisible, and the LUKS prompt goes to a VGA
 # framebuffer nobody is looking at. See remaining.md.
 set -u

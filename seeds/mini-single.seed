@@ -1,0 +1,23 @@
+# Per-machine seed for mini-single.conf.
+HOSTNAME="mini01"
+
+ADDRESS="dhcp"
+IPV4=""
+CIDR=""
+GATEWAY=""
+DNS=""
+
+# Mini PCs usually have a monitor; empty = VGA only.
+SERIAL_CONSOLE=""
+
+# Empty USERNAME = root-only.
+USERNAME=""
+USER_PASSWORD_HASH=""
+USER_AUTHORIZED_KEYS=""
+USER_SHELL="/bin/bash"
+
+# Remote LUKS unlock key (only meaningful with CRYPT="yes" in the profile).
+DROPBEAR_AUTHORIZED_KEYS=""
+
+# Empty = cryptsetup prompts interactively (or zfs-install.sh asks for a passphrase).
+LUKS_KEYFILE=""

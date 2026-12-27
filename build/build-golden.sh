@@ -1,17 +1,33 @@
 #!/usr/bin/env bash
 # build-golden.sh — build the golden Debian 13 root-on-ZFS image on the Arch build host.
 #
-# Produces:
+# Produces (per architecture; $OUT defaults to out/):
 #   $OUT/rpool.stream.zst   the golden root dataset, for `zfs recv` on the target
 #   $OUT/boot.tar.zst       the kernel payload for the ext4 /boot that lives OUTSIDE the pool
+#
+# Architectures:
+#   amd64 (default) stock Debian kernel + GRUB payload — the x86 fleet.
+#   arm64           Raspberry Pi: rpi-v8 kernel + raspi-firmware from the Raspberry Pi OS
+#                   archive (added by golden-customize.sh, which also pins ZFS back to
+#                   trixie-backports), no GRUB packages. The kernel travels INSIDE the
+#                   stream (/boot); stage_rpi_boot stages kernel8.img from it on the
+#                   target — boot.tar.zst is unused on rpi but packed anyway.
+#                   Cross-build requirement: qemu-user binfmt registered on the HOST
+#                   (Arch: pacman -S qemu-user-binfmt; systemctl start systemd-binfmt).
+#                   DKMS compiling ZFS under qemu is SLOW (tens of minutes) — not a hang.
 #
 # How it works: a file-backed ZFS pool literally named `rpool` is created on the host, so the
 # dataset paths in the stream match the target's exactly (rpool, rpool/ROOT/debian, rpool/home).
 # mmdebstrap runs inside a Debian container with that dataset bind-mounted as its target.
 #
-#   ./build/build-golden.sh                 # build (mmdebstrap in a Docker container)
+#   ./build/build-golden.sh                 # build amd64 (mmdebstrap in a Docker container)
+#   ./build/build-golden.sh --arch=arm64    # build the Raspberry Pi golden image
 #   ./build/build-golden.sh --native        # run mmdebstrap directly (Debian host / VM test)
 #   ./build/build-golden.sh --clean         # destroy the build pool afterwards
+#
+# NOTE: both architectures write the SAME output filenames — the carrier/profile contract is
+# rpool.stream.zst. Build one arch at a time and copy to the carrier before building the
+# other, or point OUT at separate directories (OUT=out/arm64 ./build/build-golden.sh --arch=arm64).
 #
 # STATUS: first draft, never executed. Run build/verify-host.sh first.
 
@@ -29,19 +45,29 @@ SUITE="trixie"
 CONTAINER_IMAGE="debian:trixie"
 DEBIAN_MIRROR="http://deb.debian.org/debian"
 
+ARCH="${ARCH:-amd64}"
 CLEAN=0
 NATIVE=0
 for arg in "$@"; do
   case "$arg" in
     --clean)  CLEAN=1 ;;
     --native) NATIVE=1 ;;
+    --arch=*) ARCH="${arg#--arch=}" ;;
     -h|--help)
-      sed -n '2,14p' "${BASH_SOURCE[0]}" >&2
+      sed -n '2,/^set -Eeuo/{/^set -Eeuo/!p}' "${BASH_SOURCE[0]}" >&2
       exit 0 ;;
     *) printf 'unknown argument: %s\n' "$arg" >&2; exit 1 ;;
   esac
 done
+case "$ARCH" in
+  amd64|arm64) ;;
+  *) printf 'bad --arch: %s (want amd64 or arm64)\n' "$ARCH" >&2; exit 1 ;;
+esac
 MODE=$([[ "$NATIVE" -eq 1 ]] && echo "native" || echo "container")
+
+# Host arch, from uname (this script's host is Arch; dpkg may not exist there).
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in x86_64) HOST_ARCH=amd64 ;; aarch64|arm64) HOST_ARCH=arm64 ;; esac
 
 log()  { printf '[build-golden] %s\n' "$*" >&2; }
 warn() { printf '[build-golden] WARN: %s\n' "$*" >&2; }
@@ -82,10 +108,14 @@ reclaim_stale_state() {
   # Our own stale pool (file-backed on $IMG) may still be imported. Destroy it —
   # but ONLY if its vdev really is our image file; anything else is someone's
   # real pool and must not be touched.
+  #
+  # Ownership proof via `zpool status -P`, NOT `zdb -C "$POOL"`: on this OpenZFS build
+  # `zdb -C rpool` fails outright ("failed to find config for pool 'rpool': no matching
+  # pools" — zdb -C takes no pool argument, it dumps all configs from the cache files),
+  # so the old test could never match and refused even OUR own stale pool (verified:
+  # first arm64 build died here). `zpool status -P` prints the full file-vdev path.
   if zpool list -H -o name 2>/dev/null | grep -qx "$POOL"; then
-    command -v zdb >/dev/null \
-      || die "zdb not found — cannot verify who owns pool '$POOL', refusing to proceed"
-    if zdb -C "$POOL" 2>/dev/null | grep -qF "$IMG"; then
+    if zpool status -P "$POOL" 2>/dev/null | grep -qF "$IMG"; then
       warn "destroying our own stale build pool '$POOL' from a previous run"
       zpool destroy -f "$POOL" 2>/dev/null \
         || die "could not destroy stale build pool '$POOL' — reboot the host, then re-run"
@@ -119,6 +149,16 @@ else
   docker info >/dev/null 2>&1 || die "docker daemon not reachable"
 fi
 
+# Cross-build: mmdebstrap runs the target's arm64 binaries (and the container mode's
+# mmdebstrap does too) purely through binfmt. With the F flag set (interpreter opened
+# at registration, as on this host: flags: PF) this works inside chroots and containers
+# alike — no qemu binary needed in the image itself.
+if [[ "$ARCH" != "$HOST_ARCH" ]]; then
+  [[ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]] \
+    || die "cross-build $HOST_ARCH -> $ARCH needs qemu-user binfmt: Arch: pacman -S qemu-user-binfmt && systemctl start systemd-binfmt"
+  log "cross-build $HOST_ARCH -> $ARCH via qemu binfmt — DKMS ZFS compile will be SLOW (tens of minutes, not a hang)"
+fi
+
 if zpool list -H -o name 2>/dev/null | grep -qx "$POOL"; then
   log "a pool named '$POOL' exists — reclaim will keep it only if it is ours"
 fi
@@ -133,6 +173,8 @@ stage "Creating file-backed build pool '$POOL' ($IMG_SIZE)"
 if [[ ! -f "$IMG" ]]; then
   truncate -s "$IMG_SIZE" "$IMG"
 fi
+# atime=off: no atime updates anywhere on the golden root — the fleet is flash-backed and
+# atime writes are pure write amplification (the SSD-wear decision; diana runs atime=off too).
 zpool create -f \
   -o ashift=12 \
   -O compression=zstd \
@@ -140,7 +182,7 @@ zpool create -f \
   -O xattr=sa \
   -O dnodesize=auto \
   -O normalization=formD \
-  -O relatime=on \
+  -O atime=off \
   -O canmount=off \
   -O mountpoint=/ \
   -R "$MNT" \
@@ -155,16 +197,31 @@ log "build root is at $MNT (dataset $POOL/ROOT/debian)"
 
 # --------------------------------------------------------------------- bootstrap
 
-stage "Bootstrapping Debian $SUITE with mmdebstrap (${MODE} mode)"
-INCLUDE="$(grep -vE '^\s*(#|$)' "$REPO/build/golden-packages.list" | paste -sd, -)"
+stage "Bootstrapping Debian $SUITE with mmdebstrap (${MODE} mode, arch=$ARCH)"
+PKG_LIST="$REPO/build/golden-packages.list"
+if [[ "$ARCH" == "arm64" ]]; then
+  PKG_LIST="$REPO/build/golden-packages.arm64.list"
+fi
+INCLUDE="$(grep -vE '^\s*(#|$)' "$PKG_LIST" | paste -sd, -)"
 log "included packages: $(printf '%s' "$INCLUDE" | tr ',' '\n' | wc -l)"
+
+# Cross container builds also get qemu-user-static in the builder container: it is the
+# belt to the host binfmt's braces (mmdebstrap may want a local qemu for its own checks).
+CROSS_QEMU=""
+[[ "$ARCH" != "$HOST_ARCH" ]] && CROSS_QEMU=" qemu-user-static"
 
 if [[ "$NATIVE" -eq 1 ]]; then
   # Native mode: this host is already Debian, so run mmdebstrap directly. Used for testing
   # the build inside a throwaway VM, and useful for anyone building on a Debian host.
   command -v mmdebstrap >/dev/null || die "mmdebstrap not installed (native mode)"
+  # arch-test is required for foreign-arch builds (mmdebstrap exits 25 without it) — the
+  # container path installs it unconditionally; --native cross on this host warns here.
+  if [[ "$ARCH" != "$HOST_ARCH" ]] && ! command -v arch-test >/dev/null; then
+    warn "arch-test not installed — mmdebstrap will refuse a cross --native build"
+  fi
   REPO_DIR="$REPO" mmdebstrap \
     --variant=important \
+    --architectures="$ARCH" \
     --components="main contrib" \
     --include="$INCLUDE" \
     --customize-hook="$REPO/build/golden-customize.sh \"\$1\"" \
@@ -179,11 +236,20 @@ else
     bash -euo pipefail -c '
       echo "==> installing mmdebstrap"
       apt-get update -qq
-      apt-get install -y -qq --no-install-recommends mmdebstrap ca-certificates
+      # apt-get update exits 0 even when EVERY fetch failed ("Could not resolve
+      # deb.debian.org" — docker-DNS blip at container start), leaving an empty index
+      # and killing the run with "Unable to locate package". Verify and retry once.
+      if ! apt-cache show mmdebstrap >/dev/null 2>&1; then
+        echo "==> index unusable after update (DNS blip?) — retrying"
+        sleep 5
+        apt-get update -qq
+      fi
+      apt-get install -y -qq --no-install-recommends mmdebstrap ca-certificates arch-test'"$CROSS_QEMU"'
 
       echo "==> running mmdebstrap"
       mmdebstrap \
         --variant=important \
+        --architectures="'"$ARCH"'" \
         --components="main contrib" \
         --include="'"$INCLUDE"'" \
         --customize-hook="/work/build/golden-customize.sh \"\$1\"" \
@@ -208,7 +274,9 @@ if [[ -s "$MNT/etc/machine-id" ]]; then
 fi
 log "identity is clean (empty machine-id, no host keys)"
 
-# /boot lives outside the pool, so its payload travels separately.
+# /boot payload: on amd64 /boot lives outside the pool, so its payload travels separately
+# as boot.tar.zst. On arm64 (rpi) the kernel must stay INSIDE the stream — stage_rpi_boot
+# stages kernel8.img from the target's own /boot — and boot.tar.zst is unused, packed anyway.
 stage "Packing the /boot payload"
 tar --zstd -cf "$OUT/boot.tar.zst" -C "$MNT/boot" .
 log "wrote $OUT/boot.tar.zst"
@@ -295,9 +363,15 @@ fi
 
 stage "Done"
 cat >&2 <<EOF
+  architecture  : $ARCH
   golden stream : $OUT/rpool.stream.zst
   boot payload  : $OUT/boot.tar.zst
 
-  Copy both to the carrier medium, then build the live installer:
+  x86_64: copy both to the carrier medium, then build the live installer:
     ./build/build-live.sh
+
+  Raspberry Pi (arm64): there is NO ISO. Copy rpool.stream.zst and this repo to an
+  already-booted 64-bit (aarch64) Pi with the target SSD attached over USB, install
+  zfsutils-linux cryptsetup zstd dosfstools util-linux, and run scripts/zfs-stamp.sh
+  there (see README.md). boot.tar.zst is unused on BOOT_MODE=rpi.
 EOF

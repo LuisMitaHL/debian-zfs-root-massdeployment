@@ -31,29 +31,34 @@ The agreed design is in **[DESIGN.md](DESIGN.md)**. The primary-source research 
 ```
 
 One golden root dataset, stamped onto any number of machines. Per-machine differences are
-fields in a **profile file**, never a fork of the image.
+split into a **profile** (hardware/storage/encryption policy) and a **seed** (hostname,
+network, login user/keys, dropbear unlock key), never a fork of the image.
 
 ## Layout
 
 | Path | What it is |
 |---|---|
 | [`DESIGN.md`](DESIGN.md) | the agreed design — read this first |
-| [`profiles/`](profiles/) | per-host profiles + the schema |
+| [`profiles/`](profiles/) | hardware/storage profiles + schema |
+| [`seeds/`](seeds/) | per-machine seeds + schema (hostname, network, users, keys) |
+| [`scripts/zfs-install.sh`](scripts/zfs-install.sh) | interactive installer on the x86_64 ISO (reads a seed as defaults) |
 | [`pick-disks.sh`](pick-disks.sh) | fills a profile's `DISKS` from `/dev/disk/by-id` (also at `/root/pick-disks.sh` on the ISO) |
-| [`scripts/zfs-stamp.sh`](scripts/zfs-stamp.sh) | stamps the golden image onto a target (dry-run by default) |
+| [`scripts/zfs-stamp.sh`](scripts/zfs-stamp.sh) | stamps the golden image onto a target (dry-run by default; `--profile` + `--seed`) |
 | [`scripts/seal-identity.sh`](scripts/seal-identity.sh) | regenerates machine-id, SSH keys, dropbear keys on first boot |
 | [`systemd/zfs-stamp-seal.service`](systemd/zfs-stamp-seal.service) | one-shot unit that runs the above |
 | [`build/verify-host.sh`](build/verify-host.sh) | checks the build host can actually build |
-| [`build/build-golden.sh`](build/build-golden.sh) | builds the golden ZFS dataset and the `/boot` payload |
-| [`build/golden-packages.list`](build/golden-packages.list) | base packages baked into the image |
-| [`build/golden-customize.sh`](build/golden-customize.sh) | mmdebstrap hook: backports ZFS, no-hibernation, sealing unit |
-| [`build/build-live.sh`](build/build-live.sh) | builds the live installer medium (USB ISO, with sshd + per-boot root password) |
+| [`build/build-golden.sh`](build/build-golden.sh) | builds the golden ZFS dataset and the `/boot` payload (`--arch=arm64` for the Pi fleet) |
+| [`build/golden-packages.list`](build/golden-packages.list) | base packages baked into the image (amd64) |
+| [`build/golden-packages.arm64.list`](build/golden-packages.arm64.list) | base packages for the Raspberry Pi (arm64) golden image |
+| [`build/golden-customize.sh`](build/golden-customize.sh) | mmdebstrap hook: backports ZFS, Zabbly Incus repo + preinstalled incus, rpi kernel on arm64, no-hibernation, sealing unit |
+| [`build/build-live.sh`](build/build-live.sh) | builds the x86_64 live installer medium (USB ISO, with sshd + per-boot root password; puts `zfs-install.sh` + `install.seed` in `/home/user`; excludes `rpi` profiles) |
 | [`tests/smoke-stamp.sh`](tests/smoke-stamp.sh) | end-to-end test of the whole pipeline inside a throwaway VM |
 | [`tests/installer-qemu.sh`](tests/installer-qemu.sh) | drives the real installer ISO in QEMU over serial and stamps a disk |
 | [`tests/boot-stamped.sh`](tests/boot-stamped.sh) | boots a stamped image in QEMU and answers the LUKS prompt over serial |
 | [`tests/inspect-stamped.sh`](tests/inspect-stamped.sh) | assembles a stamped image (LUKS → pool) and dumps its boot-critical config |
+| [`tests/test-rpi-plan.sh`](tests/test-rpi-plan.sh) | unit test for the rpi MBR partition planner (sector math, layouts, alignment) |
 | [`remaining.md`](remaining.md) | handover: what is proven, what is not, and the hard-won gotchas |
-| [`research/`](research/) | primary-source research with citations and UNVERIFIED flags |
+| [`research/`](research/) | primary-source research with citations and UNVERIFIED flags; includes the [TPM2 unlock runbook](research/tpm-unlock.md) |
 
 ## Before you build
 
@@ -83,19 +88,37 @@ sudo ./build/build-golden.sh
 
 Produces `out/rpool.stream.zst` and `out/boot.tar.zst`. The build creates a **file-backed ZFS
 pool literally named `rpool`** so the dataset paths in the stream match the target exactly.
+The golden image also preinstalls **Incus** from the official Zabbly repository
+(`https://pkgs.zabbly.com/incus/stable`) and allows that origin in
+`unattended-upgrades`, so `incus` packages receive automatic upgrades.
+
+For the **Raspberry Pi fleet** pass `--arch=arm64` (add `qemu-user-binfmt` on the host first —
+`systemctl start systemd-binfmt` — so mmdebstrap can run arm64 binaries; the DKMS ZFS compile
+under qemu takes tens of minutes, that is normal). Both architectures write the same output
+filenames, so build one arch at a time and copy to the carrier before building the other, or
+use `OUT=out/arm64`. The arm64 image gets the rpi-v8 kernel and firmware blobs from the
+Raspberry Pi OS archive, with ZFS pinned to trixie-backports — one ZFS source for the whole
+fleet. There is **no live installer medium for the Pi** — Raspberry Pi firmware cannot boot ISO
+images and the live ISO is x86_64-only. Deploy the arm64 rootfs from an **already-booted
+64-bit (aarch64) Raspberry Pi** with the target SSD attached over USB (see
+[Raspberry Pi deployment](#raspberry-pi-deployment-no-iso)); an x86_64 host with qemu-user
+binfmt remains a fallback stamp host.
 
 The build aborts if `zfs.ko` is missing from the image or if `/etc/machine-id` is not empty —
 both would produce broken or identity-cloned machines.
 
-### 2. Build the live installer medium
+### 2. Build the live installer medium (x86_64 only)
 
 ```sh
 sudo ./build/build-live.sh
 ```
 
-Produces `out/debian-zfs-installer.iso` (~998 MiB hybrid, syslinux + grub-efi).
+Produces `out/debian-zfs-installer.iso` (~998 MiB hybrid, syslinux + grub-efi). This ISO is
+x86_64-only and does **not** include `rpi` profiles; skip it for Raspberry Pi deployment (see
+[Raspberry Pi deployment](#raspberry-pi-deployment-no-iso)). The live user's home directory
+(`/home/user/`) contains `zfs-install.sh` and the `install.seed` template.
 
-### 3. Prepare the carrier USB
+### 3. Prepare the carrier USB (x86_64 targets)
 
 The ISO is static; the golden image is not. Keep them apart so the ISO does not need rebuilding
 every time the golden image changes:
@@ -111,14 +134,31 @@ Profiles default to exactly those paths.
 
 ### 4. Stamp a machine
 
-Copy the profile onto the carrier, boot the target from the USB, then:
+On the live ISO, plug in the carrier USB (the script scans USB/removable devices, lists them,
+mounts the partition containing `rpool.stream.zst` + `boot.tar.zst`, and prompts you to plug
+it in and rescan if not found). Copy/edit `/home/user/install.seed` (or a seed from the
+carrier) and run:
 
 ```sh
-sudo /usr/local/sbin/zfs-stamp.sh --profile /etc/zfs-stamp/profiles/server-mirror.conf
+/home/user/zfs-install.sh --seed /home/user/install.seed
+```
+
+It asks for all per-machine data (hostname, network, login user/keys, dropbear unlock key),
+shows whole disks from `/dev/disk/by-id` for marking (deriving single vs RAID layout),
+detects AES support and suggests AES-XTS or Adiantum, asks BIOS/UEFI and LUKS/swap options,
+writes a clean profile + seed under `~/zfs-install/`, then runs the stamp.
+
+To run the stamp manually with a hardware profile and per-machine seed:
+
+```sh
+sudo /usr/local/sbin/zfs-stamp.sh \
+  --profile /etc/zfs-stamp/profiles/server-mirror.conf \
+  --seed /media/carrier/server-mirror.seed
 ```
 
 **Dry run is the default.** Nothing is written until you add `--apply`. The script refuses to
-run unless every disk is a real `/dev/disk/by-id/*` device.
+run unless every disk is a real `/dev/disk/by-id/*` device. Legacy combined profiles without
+`--seed` are still accepted.
 
 ### 5. Verify
 
@@ -126,6 +166,48 @@ Run the acceptance gate in [DESIGN.md §14](DESIGN.md). The checks that actually
 golden-image bugs are **identity uniqueness** (stamp two machines, diff their machine-id, SSH
 host keys and dropbear initramfs keys) and **single-disk boot** (servers must boot with all but
 one disk removed).
+
+## Raspberry Pi deployment (no ISO)
+
+Raspberry Pi firmware cannot boot ISO images, so there is no Pi installer medium and
+`build-live.sh` is x86_64-only. Deploy the arm64 golden rootfs from an **already-booted 64-bit
+(aarch64) Raspberry Pi** ("helper") with the target SSD attached over USB:
+
+1. On the build host, build the arm64 golden stream (step 1 with `--arch=arm64`). Only
+   `out/arm64/rpool.stream.zst` is needed; `boot.tar.zst` is unused on `BOOT_MODE=rpi`.
+2. Copy this repository and `out/arm64/rpool.stream.zst` to the helper Pi. The helper userland
+   must be 64-bit (`uname -m` prints `aarch64`); 32-bit Raspberry Pi OS is rejected.
+3. On the helper, install the stamp tools and load ZFS:
+
+   ```sh
+   sudo apt-get update
+   sudo apt-get install -y zfsutils-linux cryptsetup zstd dosfstools util-linux
+   sudo modprobe zfs
+   ```
+
+4. Attach the target SSD over USB and set its `/dev/disk/by-id/*` paths in the profile (or run
+   `sudo ./pick-disks.sh profiles/rpi4-usb.conf`). If the helper is itself booted from ZFS pool
+   `rpool` (for example another stamped Pi), set a different `POOL` in the target profile, e.g.
+   `POOL="rpi02"`; the stream is received under that name and preflight refuses a name that is
+   already imported on the helper.
+5. From the repository on the helper, dry-run and then apply:
+
+   ```sh
+   sudo env GOLDEN_STREAM="$HOME/rpool.stream.zst" \
+     ./scripts/zfs-stamp.sh --profile profiles/rpi4-usb.conf \
+     --seed seeds/rpi4-usb.seed
+   sudo env GOLDEN_STREAM="$HOME/rpool.stream.zst" \
+     ./scripts/zfs-stamp.sh --profile profiles/rpi4-usb.conf \
+     --seed seeds/rpi4-usb.seed --apply --yes
+   ```
+
+   `GOLDEN_STREAM` may be set in the profile instead. The stamp generates a fresh target
+   `/etc/hostid` and restores the helper's own `/etc/hostid` after pool creation.
+6. Shut down the helper, move the SSD to the target Pi, and boot it. The first boot runs
+   `seal-identity.sh` to seal machine-id/SSH/dropbear identity.
+
+An x86_64 Linux host with ZFS and `qemu-aarch64` binfmt still works as a fallback stamp host,
+but the booted 64-bit Pi is the primary Pi workflow.
 
 ## Testing in a throwaway VM
 
@@ -162,6 +244,17 @@ To look at a stamped image without booting it:
 incus exec zfstest -- bash /root/debian-zfs-root/tests/inspect-stamped.sh /mnt/scratch/single.img
 ```
 
+The smoke test also covers the encryption matrix. Reuse the golden build from the first run:
+
+```sh
+# Adiantum volume cipher + 4 KiB LUKS sectors + 4 KiB Adiantum ephemeral swap:
+incus exec zfstest -- env REPO=/root/debian-zfs-root SKIP_GOLDEN=1 DISK_SIZE=10G \
+  SMOKE_LUKS_CIPHER=xchacha12,aes-adiantum-plain64 SMOKE_LUKS_SECTOR_SIZE=4096 \
+  SMOKE_SWAP=ephemeral SMOKE_SWAP_CIPHER=xchacha12,aes-adiantum-plain64 \
+  SMOKE_SWAP_SECTOR_SIZE=4096 \
+  bash /root/debian-zfs-root/tests/smoke-stamp.sh
+```
+
 It prints `crypttab`, `fstab`, the `CRYPTSETUP` hook, `grub.cfg`'s default entry, the root
 dataset properties and the initramfs's cryptsetup/dropbear counts, then tears everything down
 and — importantly — restores the root dataset's `mountpoint=/`, which it has to change in order
@@ -194,6 +287,11 @@ Everything below was executed in the test VM; the artifacts are the QEMU console
 | **OpenZFS 2.4.4 compiles via DKMS** against the stock 6.12 kernel | `find … -name 'zfs.ko*'` |
 | The initramfs contains **cryptsetup + dropbear** (6 / 7 entries) and a per-machine dropbear host key | `lsinitramfs` |
 | `/dev/disk/by-id` behaves; partitions are addressed as `<by-id>-part<N>` | installer log |
+
+**TPM2 unlock is confirmed working with the no-PCR Clevis binding** (`clevis luks bind … tpm2 '{}'`).
+The binding is per machine, not an image change. The full procedure, verification, and rollback are
+in [`research/tpm-unlock.md`](research/tpm-unlock.md). Multi-container/single-disk boot and the
+passphrase/dropbear fallbacks still need to be recorded across the fleet.
 
 ## The bugs booting a stamped image found
 
@@ -276,11 +374,13 @@ local cache cannot.
 | Area | Why it still needs a look |
 |---|---|
 | **Real hardware** | Everything was tested in QEMU. `DESIGN.md` §14 (identity uniqueness across two machines, single-disk boot, mdadm degradation) has never run on a physical machine. |
+| **Raspberry Pi native stamp** | The rpi partition planner and ISO profile exclusion are unit-tested; stamping from an already-booted aarch64 Pi helper has not been exercised on real hardware here. |
 | UEFI automated test | The stamped image has only been booted on **BIOS**. UEFI booting of the ISO works, but the automated UEFI test drops to the firmware shell because the reused `vars.fd` accumulates NVRAM entries; use a fresh `OVMF_VARS_4M.fd` per run and `-boot order=d`. |
 | **`/etc/hostid` vs the pool-label hostid** | `zgenhostid` writes the file; whether it updates the running kernel hostid ZFS reads is unclear. Symptom if it matters: "pool may be in use from other system" → one-off `zpool import -f`. The stamped image did boot, so it is at least not fatal. |
 | Server class end to end | Only the mini profile has been stamped and booted. mdadm RAID1 `/boot`, raidz topologies, and the zram path are exercised only by the loop-disk smoke test. |
 | `smoke-stamp.sh` status | It was 14/14 **before** `stage_finish` and the crypttab-UUID change landed, and has not been green since — the VM rebooted mid-run twice. Its assertions have been updated for the new `stage_verify` stage and the root-dataset layout, plus new ones for `grub.cfg`, `systemd-cryptsetup` and zram, but it has not been re-run to green. See `remaining.md` §5.1 and §5.2. |
 | Cache speedup | The 890 MB cache is populated; the second-build speedup has not been measured. |
+| TPM2 fleet breadth | The no-PCR binding is confirmed; multi-container/single-disk boot, passphrase/dropbear fallback, and kernel updates are not yet recorded across the fleet. See [`research/tpm-unlock.md`](research/tpm-unlock.md). |
 | Secure Boot | Off. DKMS already auto-signs `zfs.ko` with `/var/lib/dkms/mok.{key,pub}`; the remaining work is MOK **enrollment**. |
 
 ## Decisions worth remembering
@@ -297,9 +397,29 @@ local cache cannot.
 - **The kernel command line is not optional plumbing.** `nohibernate`, the serial console and
   the zswap parameters all reach the kernel through `/etc/default/grub.d/99-zfs-stamp.cfg`,
   which only takes effect because `update-grub` runs afterwards.
-- **`SERIAL_CONSOLE` for headless machines.** It is the only way to see the LUKS prompt and the
+- **`SERIAL_CONSOLE` (seed) for headless machines.** It is the only way to see the LUKS prompt and the
   boot log without a monitor — and the only way to test a boot automatically.
 - **Hibernation is disabled four ways**: `nohibernate`, `sleep.conf.d`, masked units, and the
   absence of any resumable swap image.
-- **dropbear unlock is interactive.** Every unattended reboot needs a human. Migrating to
-  Clevis-TPM2/Tang is the planned fix.
+- **dropbear unlock is interactive; Clevis-TPM2 is the fix.** Every unattended reboot otherwise
+  needs a human. A no-PCR Clevis TPM2 binding (`tpm2 '{}'`) is confirmed working; the passphrase
+  and dropbear remain fallbacks. See [`research/tpm-unlock.md`](research/tpm-unlock.md).
+- **Time sync is baked into the image, not assumed.** `systemd-timesyncd` (Debian-pool
+  defaults, zero config) + `fake-hwclock`. The Pi 4 has no battery RTC: without these the
+  clock froze at image-build date after every boot (observed on the first stamped Pi;
+  diana survives only via timesyncd). `fake-hwclock load` moves the clock only *forward*, so
+  it is a no-op on machines with a working RTC.
+- **`atime=off` on the pool.** The fleet is flash-backed; atime updates are pure write
+  amplification. `/boot` already mounts `noatime`, and the reference host diana also runs
+  `atime=off` locally.
+- **Sealing re-homes the persistent journal.** journald (`Storage=auto`) persists only into
+  `/var/log/journal/<machine-id>`; PID1 generates a machine-id at boot *before*
+  `seal-identity.sh` writes the sealed one, so the script also recreates that directory
+  under the new id — otherwise the journal stays volatile-only and `journalctl -b` finds no
+  boots (observed on the first stamped Pi).
+- **Interface names: `eth0` on mini PCs + all `rpi`, predictable names on servers.** The
+  stamp writes an *empty* `/etc/systemd/network/99-default.link` for those classes — systemd
+  does not merge `.link` files, so the empty `/etc` file replaces the stock policy and udev
+  keeps the kernel's `eth0` (the reference official image uses the same trick; `dpkg -S`
+  owns no such file there). Servers keep Debian's `eno1`/`end0`. Cosmetic either way:
+  `10-wired.network` matches `Name=en*`, which covers both spellings.

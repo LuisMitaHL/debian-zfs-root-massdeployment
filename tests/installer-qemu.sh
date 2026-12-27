@@ -3,7 +3,7 @@
 #
 #   cdrom   : the installer ISO
 #   vdb     : the target disk (serial=zfstarget -> /dev/disk/by-id/virtio-zfstarget)
-#   vdc     : the carrier medium (golden stream, boot payload, profile, key, stamp script)
+#   vdc     : the carrier medium (golden stream, boot payload, profile, seed, key, stamp script)
 #
 # The stamp script is taken from the CARRIER, not from the copy baked into the ISO. That is
 # deliberate: it means a change to scripts/zfs-stamp.sh can be tested in ~15 minutes instead of
@@ -40,7 +40,6 @@ install -m 0755 "$REPO/scripts/zfs-stamp.sh" /mnt/carrier/zfs-stamp.sh
 cat > /mnt/carrier/mini.conf <<'EOF'
 PROFILE_NAME="mini-single"
 CLASS="mini"
-HOSTNAME="mini01"
 DISKS=(/dev/disk/by-id/virtio-zfstarget)
 TOPOLOGY="single"
 BOOT_MODE="bios"
@@ -49,6 +48,9 @@ SWAP_SIZE="2G"
 ZSWAP="yes"
 ZRAM="no"
 CRYPT="yes"
+EOF
+cat > /mnt/carrier/mini.seed <<'EOF'
+HOSTNAME="mini01"
 LUKS_KEYFILE="/media/carrier/luks.key"
 DROPBEAR_AUTHORIZED_KEYS="/media/carrier/dropbear.pub"
 ADDRESS="dhcp"
@@ -110,8 +112,8 @@ CATPID=$!
   sleep 7;  printf 'echo live | sudo -S mkdir -p /media/carrier\n'
   sleep 7;  printf 'echo live | sudo -S mount /dev/vdb /media/carrier; ls -l /media/carrier\n'
   sleep 10; printf 'echo live | sudo -S install -m 0755 /media/carrier/zfs-stamp.sh /usr/local/sbin/zfs-stamp.sh && echo ===SCRIPTREADY===\n'
-  sleep 8;  printf 'echo ===DRYRUN===; echo live | sudo -S /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/mini.conf\n'
-  sleep 45; printf 'echo ===APPLY===; echo live | sudo -S /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/mini.conf --apply --yes\n'
+  sleep 8;  printf 'echo ===DRYRUN===; echo live | sudo -S /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/mini.conf --seed /media/carrier/mini.seed\n'
+  sleep 45; printf 'echo ===APPLY===; echo live | sudo -S /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/mini.conf --seed /media/carrier/mini.seed --apply --yes\n'
   # Diagnostics for the one wart that survives: `zpool export` refuses in the live environment.
   # Everything mount-related is fixed (the "still mounted" warning is gone), so if the export
   # still fails, this dump is what says what is actually holding the pool.

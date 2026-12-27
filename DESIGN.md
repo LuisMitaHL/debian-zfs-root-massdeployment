@@ -32,7 +32,8 @@ Objective: provision Debian 13 root-on-ZFS fast, mobile, one operator
 │  Root cause of slowness: manual labour; no persistent caches on site
 │
 ├── DELIVERY
-│   ├── Install medium ....... custom Debian live-build USB image (iso-hybrid, contrib enabled)
+│   ├── Install medium ....... custom Debian live-build USB image (iso-hybrid, contrib enabled),
+│   │                          x86_64 only; Raspberry Pi rootfs is stamped from a booted aarch64 Pi
 │   ├── Golden root .......... built once (mmdebstrap), stamped via zfs send/recv
 │   └── Build host ........... Debian container on the Arch box; ZFS native on host
 │
@@ -60,7 +61,7 @@ Objective: provision Debian 13 root-on-ZFS fast, mobile, one operator
 │   └── Hibernation .......... disabled everywhere, unconditionally
 │
 ├── FLEET
-│   ├── One golden dataset; per-host profile = topology/boot/crypto/variant
+│   ├── One golden dataset; hardware profile + per-host seed = layout/crypto + identity/network
 │   ├── Identity sealed ....... machine-id, SSH host keys, dropbear initramfs keys, hostid
 │   └── Updates .............. unattended-upgrades in place; re-stamp only at Debian 14
 │
@@ -70,7 +71,8 @@ Objective: provision Debian 13 root-on-ZFS fast, mobile, one operator
 Deliberately **rejected**: `debian-installer` preseed for ZFS root (no `partman-zfs` in trixie,
 no `zfs` preseed method — it cannot be done); ZFS native encryption (found buggy in testing);
 `bpool`; ZFSBootMenu; hibernation; PXE/netboot (ISO-only by decision — one medium to build,
-test and carry).
+test and carry; Raspberry Pi has no ISO because Pi firmware cannot boot ISO images — its arm64
+rootfs is stamped from an already-booted aarch64 Pi helper).
 
 ## 3. Hardware classes
 
@@ -81,7 +83,7 @@ test and carry).
 | Distinct layout | yes — extra swap partition | no swap partition (zram) |
 
 Everything else is shared. The golden root dataset is **identical** across both classes; only
-the per-host profile differs.
+the hardware profile and per-host seed differ.
 
 ## 4. Disk layout
 
@@ -152,7 +154,7 @@ while the stamping script reported success.
 ### 5.2 Serial console (headless machines)
 
 Servers rarely have a monitor, and the LUKS prompt plus the boot log have to be reachable. The
-`SERIAL_CONSOLE` profile key (`ttyS0,115200`) sets three layers: the kernel command line
+`SERIAL_CONSOLE` seed key (`ttyS0,115200`) sets three layers: the kernel command line
 (`console=tty0 console=ttyS0,115200` — `tty0` first so a monitor still shows kernel messages,
 while `/dev/console`, and therefore the LUKS askpass prompt, is the serial port), GRUB
 (`GRUB_TERMINAL="console serial"`), and a `serial-getty@ttyS0` login prompt on the installed
@@ -193,7 +195,7 @@ zpool create -f \
   -O xattr=sa \
   -O dnodesize=auto \
   -O normalization=formD \
-  -O relatime=on \
+  -O atime=off \
   -O canmount=off \
   -O mountpoint=none \
   rpool mirror /dev/mapper/zfs0 /dev/mapper/zfs1
@@ -238,17 +240,35 @@ rpool/home                  separate, preserved across re-stamps
 
 - **LUKS2, under ZFS, one container per disk.** Chosen over LUKS1 for 32 keyslots vs 8, native
   tokens, and because `systemd-cryptenroll` TPM2 requires LUKS2.
-- **Unlock now:** `dropbear-initramfs` on port **2222** — a human SSHes to the machine
+- **Cipher and sector size are hardware profile fields.** Defaults stay `aes-xts-plain64`
+  (512-bit key) and `LUKS_SECTOR_SIZE=auto`. The optional `xchacha12,aes-adiantum-plain64`
+  (256-bit key) targets machines without AES acceleration; the same cipher encrypts LUKS2
+  data segments and keyslots. `LUKS_SECTOR_SIZE=4096` formats the container with
+  `--sector-size 4096` (512 remains
+  available); an explicit 4 KiB encryption sector on a 512e disk raises torn-write exposure on
+  power loss, so ZFS checksums/redundancy above LUKS are the mitigation. Preflight benchmarks
+  the chosen cipher, and `stage_verify` checks the kernel/initramfs have Adiantum when it is
+  selected. Both x86 and `BOOT_MODE=rpi` support Adiantum; the arm64 `rpi-v8` kernel ships
+  `adiantum`/`chacha20` as modules and the stamp verifies they reach the initramfs.
+- **Ephemeral swap encryption is configured independently** via `SWAP_CIPHER` and
+  `SWAP_SECTOR_SIZE` (defaults `aes-xts-plain64` / `512`). Swap is plain dm-crypt on
+  `/dev/urandom`, so crypttab carries the values explicitly:
+  `swap,cipher=...,size=...,sector-size=...`. After formatting/opening, stage_verify validates
+  the active volume cipher and explicit sector size (and checks the swap crypttab options).
+- **Fallback unlock:** `dropbear-initramfs` on port **2222** — a human SSHes to the machine
   while it is in the initramfs (`ssh -p 2222 root@<addr>`) and runs `cryptroot-unlock`.
   Port 22 stays the real sshd's; 2222 is unambiguously "unlock me".
-- **Unlock later:** `clevis luks bind` adds a TPM2 or Tang keyslot **without re-encrypting**.
-  `clevis-initramfs` does hook `initramfs-tools` on trixie, so this is a keyslot migration, not
-  a reinstall. Plan for a fallback keyslot (Shamir) so a Tang outage cannot brick the fleet.
+- **Unlock (confirmed):** `clevis luks bind` adds a TPM2 keyslot **without re-encrypting**.
+  `clevis-initramfs` hooks `initramfs-tools` on trixie, so this is a keyslot migration, not a
+  reinstall. The confirmed working binding is **no PCR** (`tpm2 '{}'`); see
+  [`research/tpm-unlock.md`](research/tpm-unlock.md). The existing passphrase keyslot is the
+  fallback; a Shamir keyslot is only needed if Tang is added later.
 
 **Accepted operational cost:** dropbear is remote-**interactive**, not automatic. **Every**
-reboot — including an unattended reboot after a power event — stops in the initramfs until a
-human connects. With no OOB management, a power blip on a remote mini PC is an outage until
-someone SSHes in. This is accepted for now and is the primary driver for moving to Clevis-TPM2.
+reboot without TPM unlock — including an unattended reboot after a power event — stops in the
+initramfs until a human connects. With no OOB management, a power blip on a remote mini PC is
+an outage until someone SSHes in. The no-PCR Clevis TPM2 binding removes that dependency on
+machines with a TPM2; dropbear remains the fallback.
 
 **Requirements:**
 
@@ -375,6 +395,15 @@ address plus that password, so the operator can `ssh root@<addr>`. Sources live 
 **Carried on one USB:** live environment + stamping script + golden stream + the `/boot`
 payload. Nothing is fetched at install time.
 
+**Raspberry Pi (arm64) has no installer medium.** Pi firmware cannot boot ISO images, so
+`build-live.sh` builds only the x86_64 ISO and excludes `rpi` profiles. The arm64 golden rootfs
+is stamped from an **already-booted 64-bit (aarch64) Raspberry Pi** with the target SSD
+attached over USB; the helper needs `zfsutils-linux`, `cryptsetup`, `zstd`, `dosfstools` and
+`util-linux` and receives `rpool.stream.zst` via `GOLDEN_STREAM` (no `boot.tar.zst` is used).
+An x86_64 host with qemu-user binfmt remains a fallback. If the helper itself uses ZFS pool
+`rpool`, the target profile must set a different `POOL` (e.g. `rpi02`); the stamp restores the
+helper's `/etc/hostid` after pool creation.
+
 **Notes / to verify:**
 
 - `live-build` needs privileged loop/mount access to assemble the ISO. Verify this works in
@@ -387,25 +416,30 @@ payload. Nothing is fetched at install time.
 
 ## 10. Stamping flow
 
-Run from the live environment on the target:
+Run from the live environment on x86_64, or from an already-booted aarch64 Pi helper for
+`BOOT_MODE=rpi`:
 
 1. Confirm target disks by `/dev/disk/by-id/*`; refuse to proceed on ambiguity.
    (`pick-disks.sh` writes the profile's DISKS block from a numbered menu.)
 2. Partition every disk (sgdisk), with alignment.
 3. Create mdadm RAID1 for `/boot` (servers); mkfs.ext4.
-4. Create and open the LUKS2 containers (zpool members; swap on mini PCs).
+4. Create and open the LUKS2 containers (zpool members; swap on mini PCs) with the profile's
+   cipher/sector settings, then verify the opened mapping reports the requested volume cipher
+   and (when not `auto`) sector size.
 5. `zpool create` with `ashift=12` and default feature selection (no compatibility pin).
-6. `zfs recv` the golden stream into `rpool`.
+6. `zfs recv` the golden stream into `POOL` (default `rpool`).
 7. Mount the received root; populate ext4 `/boot` from the carried kernel+initramfs payload;
    run `update-initramfs -u -k all`.
 8. `grub-install` to **every** disk; one `efibootmgr` entry per disk (UEFI) and `EF02` for BIOS.
 9. **`update-grub`** — see §5.1. Without this the target has no menu and does not boot.
-10. Write the per-host profile values (hostname, address, swap/zram variant, serial console,
-    kernel command line, optional login user with sudo).
+10. Write the hardware profile values (swap/zram variant, kernel command line) and per-machine
+    seed values (hostname, address, serial console, optional login user with sudo).
 11. **`stage_verify`: refuse to report success on a target that cannot boot.** Checks that
     `grub.cfg` exists and names `root=ZFS=<pool>/ROOT/debian`, that `nohibernate` and the serial
     console are on the kernel line, that the initramfs contains cryptsetup/cryptroot/dropbear
-    plus a dropbear host key, that each `crypttab` entry is keyed by LUKS UUID, that
+    plus a dropbear host key, that each `crypttab` entry is keyed by LUKS UUID and matches the
+    configured cipher/sector size (including the ephemeral-swap cipher options),
+    that Adiantum modules are present in the target kernel/initramfs when selected, that
     `/etc/hostid` is per-machine, that `systemd-cryptsetup` is installed, that the zram
     configuration matches the class, and that the login user (if any) exists with sudo.
     A green `[ ok ] installed` now implies all of that.
@@ -431,10 +465,11 @@ silently defeat host verification. Scrub before sending the stream:
 
 ## 12. Fleet model, updates and lifecycle
 
-- **One golden root dataset.** All per-machine variation is a field in a single profile file.
-- **Variation axes** — everything below is a profile parameter, not an image fork: pool
-  topology, device list, ESP layout, bootloader targets, swap/zram variant, LUKS on/off,
-  hostname and addressing.
+- **One golden root dataset.** All variation is data, not an image fork: a reusable hardware
+  profile plus a per-machine seed.
+- **Variation axes** — hardware profile: pool topology, device list, ESP layout, bootloader
+  targets, swap/zram variant, LUKS on/off/cipher/sector; per-machine seed: hostname,
+  addressing, serial console, login user and keys, dropbear/LUKS unlock material.
 - **Updates: in-place `unattended-upgrades`.** Re-stamping is reserved for major upgrades
   (e.g. Debian 14), where machines are rebuilt from a new golden image.
 - **Keep 2–3 kernels in `/boot`.** This is the mitigation for the one sharp edge of putting
@@ -458,8 +493,9 @@ Secure Boot is **OFF** now, deliberately. The future path is additive:
    signed `zfs.ko`/`spl.ko` at build time. So the remaining work is not signing but
    **enrollment**: `mokutil --import /var/lib/dkms/mok.pub`, then one interactive confirmation
    at the next reboot, per machine. That interactive step is the whole reason this is deferred.
-3. TPM unlock: `clevis luks bind` adds a TPM2 keyslot to the existing LUKS2 volumes, with no
-   re-encryption. Consider binding to Secure Boot state (PCR 7).
+3. TPM unlock: **confirmed** with a no-PCR Clevis binding (`tpm2 '{}'`) on the existing LUKS2
+   volumes, with no re-encryption. After Secure Boot is enabled and stable, rebind with PCR 7.
+   Procedure and rollback: [`research/tpm-unlock.md`](research/tpm-unlock.md).
 
 ## 14. Verification / acceptance gate
 
@@ -477,6 +513,9 @@ Do not trust the pipeline until a freshly stamped machine passes all of this:
   erroring — check `journalctl -b | grep -i zram`.
 - dropbear unlock reachable at the machine's known address, port 2222
   (`ssh -p 2222 root@<addr>`); `cryptroot-unlock` succeeds.
+- **If a TPM2 is present and enrolled:** the no-PCR Clevis binding unlocks at boot, and the
+  passphrase prompt plus dropbear port 2222 remain available. Procedure:
+  [`research/tpm-unlock.md`](research/tpm-unlock.md).
 - **No hibernation:** `cat /sys/power/disk` / `state` behaviour consistent with `nohibernate`;
   `systemctl status hibernate.target` masked; `AllowHibernation=no` present.
 - **Identity is unique:** two machines stamped from the same image have different
@@ -495,14 +534,14 @@ Do not trust the pipeline until a freshly stamped machine passes all of this:
 | backports 2.4.4 accepted only 2026-09-12 | young package | monitor; older bpo versions remain in the pool if a pin is needed |
 | Stock trixie media cannot import the pools | no rescue with a plain ISO | all media carry backports ZFS; `zpool upgrade` treated as a fleet-wide change |
 | Installer ZFS newer than target ZFS | un-importable pool, unrecoverable | build the live image from backports so live == target; re-introduce a compat pin if that ever changes |
-| dropbear = human at every boot | unattended reboots are outages | accepted; migrate to Clevis-TPM2/Tang |
+| dropbear = human at every boot | unattended reboots are outages | no-PCR Clevis TPM2 confirmed; dropbear/passphrase remain fallbacks |
 | `/boot` outside the pool | rollback needs a matching kernel | retain 2–3 kernels; `update-initramfs` after rollback |
 | mdadm RAID1 `/boot` | silent degradation | monitoring + alerting, not `/proc/mdstat` |
 | zram + ZFS ARC contend for RAM | memory pressure / OOM | size zram against ARC (`zfs_arc_max`) deliberately |
 | `systemd-cryptsetup` is only a Recommends of systemd | `/etc/crypttab` inert; ~90 s boot stall; no ephemeral swap | installed explicitly and asserted by `stage_verify` |
 | Forgetting `update-grub` | target has no GRUB menu and never boots, while stamping reports success | `stage_verify` refuses to pass without a valid `grub.cfg` |
 | Hibernation re-enabled by a stray unit | violates a hard requirement | `nohibernate` + sleep.conf + masked units + no swap image |
-| `clevis-initramfs` behaviour with initramfs-tools | future TPM path | confirm in a lab machine before committing to it |
+| TPM2 rollout breadth | no-PCR unlock confirmed, but multi-container/single-disk boot, fallback paths, and kernel updates are not yet recorded fleet-wide | follow the checklist in [`research/tpm-unlock.md`](research/tpm-unlock.md) |
 
 ## 16. Sources
 

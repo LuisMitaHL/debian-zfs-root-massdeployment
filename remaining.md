@@ -447,6 +447,20 @@ Each of these cost a debugging cycle and is verified.
     the initramfs never needed that swap (nothing resumes; systemd creates it at real
     boot). `setupcon is missing` is fixed by the `console-setup` package in the golden
     image — which also gives the LUKS prompt a real keymap.
+23. **The persistent journal is keyed to the machine-id — sealing must re-home it.**
+    journald with `Storage=auto` writes only to `/var/log/journal/<machine-id>`. On first
+    boot PID1 generates a machine-id, journald creates its directory under that id, and
+    `seal-identity.sh` then writes a *different* sealed id — result: stale dir
+    (`6661cc23…` vs `4005aef2…` on the first stamped Pi), journald keeps nothing on disk,
+    `journalctl -b` / `--list-boots` report "No journal files were found". The seal script
+    now recreates the directory under the sealed id and drops stale ones (journald notices
+    via inotify; no restart). Same class of bug for anything else keyed by machine-id.
+24. **No time sync = clock frozen at image-build date.** Comparative against reference
+    host diana (2026-09-23): the first stamped Pi had no `systemd-timesyncd`, no
+    `fake-hwclock`, no RTC (Pi 4 has none) — `timedatectl` showed the build date and
+    `NTP service: n/a`. Both packages are now in both golden package lists and enabled in
+    `golden-customize.sh` (without `|| true`: a renamed unit must fail the build).
+    `fake-hwclock load` only moves the clock forwards, so RTC machines are unaffected.
 
 ---
 
@@ -510,8 +524,9 @@ These were decided deliberately in interview; the reasoning is in `DESIGN.md`:
   from the same source as the target. Invariant: *installer OpenZFS must never exceed the
   target's.* A stock trixie ISO cannot rescue these pools.
 - **No `altroot` (`-R`).** It is a *persistent* pool property, not per-import.
-- **LUKS2 under ZFS**, one container per disk. Unlock via `dropbear-initramfs` now;
-  Clevis-TPM2/Tang later (additive keyslots).
+- **LUKS2 under ZFS**, one container per disk. `dropbear-initramfs` remains the fallback;
+  a no-PCR Clevis TPM2 binding (`tpm2 '{}'`) is confirmed working. See
+  [`research/tpm-unlock.md`](research/tpm-unlock.md).
 - **Hibernation disabled unconditionally** (nohibernate + sleep.conf.d + masked units + no
   resumable swap image).
 - **Mini PCs**: ephemeral-key encrypted swap + zswap. **Servers**: zram only.

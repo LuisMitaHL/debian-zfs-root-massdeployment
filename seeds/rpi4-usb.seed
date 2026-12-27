@@ -1,0 +1,26 @@
+# Per-machine seed for rpi4-usb.conf.
+HOSTNAME="rpi01"
+
+ADDRESS="dhcp"
+IPV4=""
+CIDR=""
+GATEWAY=""
+DNS=""
+
+# serial0 is the firmware alias for the primary UART (ttyAMA0/ttyS0 also accepted).
+SERIAL_CONSOLE="serial0,115200"
+
+# Optional login user with sudo (empty = root-only).
+# Test credential — change USER_PASSWORD_HASH for production (openssl passwd -6).
+USERNAME="operator"
+# Test password: operator
+USER_PASSWORD_HASH='$6$lN//rBfoaLWEk7kv$JQSHwr5de5Bho2ZuGt2FJ2XqGzzMZ6K.TdRrJY7wqrvs60itmJGQ1lXs2nzpi9R0YesrrA038dewR1oqltJrq/'
+USER_AUTHORIZED_KEYS=""
+USER_SHELL="/bin/bash"
+
+# Remote unlock (dropbear in the initramfs): only meaningful with CRYPT="yes".
+DROPBEAR_AUTHORIZED_KEYS=""
+
+# Unattended provisioning only: passphrase file for non-interactive luksFormat/open.
+# Never leave it on the carrier.
+LUKS_KEYFILE=""

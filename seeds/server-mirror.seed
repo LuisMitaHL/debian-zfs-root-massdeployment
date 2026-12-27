@@ -1,0 +1,29 @@
+# Per-machine seed for server-mirror.conf.
+HOSTNAME="srv01"
+
+ADDRESS="static"
+IPV4="192.0.2.10"
+CIDR="24"
+GATEWAY="192.0.2.1"
+DNS="192.0.2.53"
+
+# Headless server: put GRUB, the kernel log and the LUKS prompt on the serial port.
+SERIAL_CONSOLE="ttyS0,115200"
+
+# Optional login user with sudo (empty = root-only). Needs sudo in the golden image.
+# USERNAME="operator"
+# USER_PASSWORD_HASH='$6$...'
+# USER_AUTHORIZED_KEYS="/media/carrier/authorized_keys"
+USERNAME=""
+USER_PASSWORD_HASH=""
+USER_AUTHORIZED_KEYS=""
+USER_SHELL="/bin/bash"
+
+# Remote unlock (dropbear in the initramfs): public key file the initramfs accepts.
+# Without this, LUKS unlock is console/serial only.
+#DROPBEAR_AUTHORIZED_KEYS="/media/carrier/authorized_keys"
+DROPBEAR_AUTHORIZED_KEYS=""
+
+# Unattended provisioning only: passphrase file for non-interactive luksFormat/open.
+# Without it, cryptsetup prompts once per disk. Never leave it on the carrier.
+LUKS_KEYFILE=""

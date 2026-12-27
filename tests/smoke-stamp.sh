@@ -23,6 +23,14 @@ DISK_SIZE="${DISK_SIZE:-4G}"
 IMG_SIZE="${IMG_SIZE:-6G}"
 N_DISKS="${N_DISKS:-2}"
 SUITE="trixie"
+# Optional encryption matrix overrides:
+#   SMOKE_LUKS_CIPHER=xchacha12,aes-adiantum-plain64 SMOKE_LUKS_SECTOR_SIZE=4096 \
+#     bash tests/smoke-stamp.sh
+SMOKE_LUKS_CIPHER="${SMOKE_LUKS_CIPHER:-aes-xts-plain64}"
+SMOKE_LUKS_SECTOR_SIZE="${SMOKE_LUKS_SECTOR_SIZE:-auto}"
+SMOKE_SWAP="${SMOKE_SWAP:-none}"
+SMOKE_SWAP_CIPHER="${SMOKE_SWAP_CIPHER:-aes-xts-plain64}"
+SMOKE_SWAP_SECTOR_SIZE="${SMOKE_SWAP_SECTOR_SIZE:-512}"
 
 PASS=0; FAIL=0
 declare -a RESULTS=()
@@ -187,11 +195,10 @@ pass "carrier staged at /media/carrier"
 
 # --------------------------------------------------------------------- profile
 
-step "Writing the smoke profile"
+step "Writing the smoke profile + seed"
 cat > "$WORK/smoke.conf" <<EOF
 PROFILE_NAME="smoke"
 CLASS="server"
-HOSTNAME="smoke01"
 DISKS=(
 $(for (( i=0; i<N_DISKS; i++ )); do printf '  /dev/disk/by-id/smoke-disk%s\n' "$i"; done)
 )
@@ -199,14 +206,22 @@ TOPOLOGY="mirror"
 # Both bootloaders: the smoke images double as the server-boot test source
 # (tests/boot-stamped.sh boots them on BIOS with 1 or 2 disks attached).
 BOOT_MODE="both"
-SWAP="none"
+SWAP="$SMOKE_SWAP"
 ZRAM="yes"
+SWAP_CIPHER="$SMOKE_SWAP_CIPHER"
+SWAP_SECTOR_SIZE="$SMOKE_SWAP_SECTOR_SIZE"
 CRYPT="yes"
+LUKS_CIPHER="$SMOKE_LUKS_CIPHER"
+LUKS_SECTOR_SIZE="$SMOKE_LUKS_SECTOR_SIZE"
+EOF
+
+cat > "$WORK/smoke.seed" <<EOF
+HOSTNAME="smoke01"
 LUKS_KEYFILE="$WORK/luks.key"
 DROPBEAR_AUTHORIZED_KEYS="$WORK/dropbear_key.pub"
 USERNAME="smokeuser"
-# Single quotes: the hash contains $ characters that double quotes would expand
-# when zfs-stamp.sh sources this profile under set -u.
+# Single quotes: the hash contains \$ characters that double quotes would expand
+# when zfs-stamp.sh sources this seed under set -u.
 USER_PASSWORD_HASH='$USER_HASH'
 USER_AUTHORIZED_KEYS="$WORK/user_key.pub"
 ADDRESS="dhcp"
@@ -216,7 +231,7 @@ EOF
 # --------------------------------------------------------------------- dry run
 
 step "Dry run (must not write anything)"
-if "$REPO/scripts/zfs-stamp.sh" --profile "$WORK/smoke.conf" >"$WORK/dryrun.log" 2>&1; then
+if "$REPO/scripts/zfs-stamp.sh" --profile "$WORK/smoke.conf" --seed "$WORK/smoke.seed" >"$WORK/dryrun.log" 2>&1; then
   pass "dry run completed"
 else
   fail "dry run failed — see $WORK/dryrun.log"
@@ -226,7 +241,7 @@ fi
 # --------------------------------------------------------------------- apply
 
 step "Applying (this is the real end-to-end test)"
-if "$REPO/scripts/zfs-stamp.sh" --profile "$WORK/smoke.conf" --apply --yes \
+if "$REPO/scripts/zfs-stamp.sh" --profile "$WORK/smoke.conf" --seed "$WORK/smoke.seed" --apply --yes \
      >"$WORK/apply.log" 2>&1; then
   pass "zfs-stamp.sh --apply completed"
 else
@@ -237,6 +252,52 @@ fi
 # --------------------------------------------------------------------- assertions
 
 step "Assertions on the stamped, finished result"
+
+# The LUKS data partition index depends on boot mode and swap presence (BIOS adds p2, swap
+# adds another), so discover each disk's LUKS partition by probing instead of hardcoding p3.
+LUKS_PARTS=()
+for d in "${LOOPS[@]}"; do
+  luks_part=""
+  for p in "${d}"p*; do
+    if [[ -e "$p" ]] && cryptsetup isLuks "$p" 2>/dev/null; then
+      luks_part="$p"
+      break
+    fi
+  done
+  [[ -n "$luks_part" ]] || die "no LUKS partition found on $d"
+  LUKS_PARTS+=("$luks_part")
+done
+
+# The LUKS2 data-segment cipher and sector size are stored in the header. In luksDump the
+# active volume uses lower-case `cipher:`/`sector:` under Data segments; assertion checks
+# those data-segment fields rather than the keyslot `Cipher:` field.
+luks_dump="$(cryptsetup luksDump "${LUKS_PARTS[0]}" 2>/dev/null || true)"
+got_luks_cipher="$(awk -F: '/^[[:space:]]*cipher:/ {gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2; exit}' <<<"$luks_dump")"
+got_luks_sector="$(awk -F: '/^[[:space:]]*sector:/ {gsub(/[^0-9]/,"",$2); print $2; exit}' <<<"$luks_dump")"
+got_luks_key="$(awk -F: '/^[[:space:]]*Key:/ {gsub(/[^0-9]/,"",$2); print $2; exit}' <<<"$luks_dump")"
+want_luks_key=512
+[[ "$SMOKE_LUKS_CIPHER" == "xchacha12,aes-adiantum-plain64" ]] && want_luks_key=256
+if [[ "$got_luks_cipher" == "$SMOKE_LUKS_CIPHER" ]]; then
+  pass "LUKS volume cipher is $got_luks_cipher"
+else
+  fail "LUKS volume cipher is '${got_luks_cipher:-unknown}', wanted $SMOKE_LUKS_CIPHER"
+fi
+if [[ "$got_luks_key" == "$want_luks_key" ]]; then
+  pass "LUKS volume key size is ${got_luks_key} bits"
+else
+  fail "LUKS volume key size is '${got_luks_key:-unknown}', wanted $want_luks_key"
+fi
+if [[ "$SMOKE_LUKS_SECTOR_SIZE" != "auto" ]]; then
+  if [[ "$got_luks_sector" == "$SMOKE_LUKS_SECTOR_SIZE" ]]; then
+    pass "LUKS sector size is $got_luks_sector bytes"
+  else
+    fail "LUKS sector size is '${got_luks_sector:-unknown}', wanted $SMOKE_LUKS_SECTOR_SIZE"
+  fi
+elif [[ "$got_luks_sector" == "512" || "$got_luks_sector" == "4096" ]]; then
+  pass "LUKS sector size auto-selected ${got_luks_sector} bytes"
+else
+  fail "LUKS sector size auto selection gave '${got_luks_sector:-unknown}'"
+fi
 
 # zfs-stamp.sh ends by exporting the pool and closing the containers. Verify THAT state first:
 # it is what the firmware and initramfs will actually see. But the §5.5 export wart means the
@@ -283,7 +344,7 @@ else
   LOOP_ALIAS=()
   for (( i=0; i<N_DISKS; i++ )); do
     LOOP_ALIAS+=("/dev/disk/by-id/smoke-disk${i}")
-    cryptsetup open --key-file "$WORK/luks.key" "${LOOPS[$i]}p3" "zfs${i}" 2>/dev/null || true
+    cryptsetup open --key-file "$WORK/luks.key" "${LUKS_PARTS[$i]}" "zfs${i}" 2>/dev/null || true
   done
   if zpool import -N -R /mnt/check -f rpool 2>/dev/null; then
     pass "pool imports cleanly from the stamped disks"
@@ -338,6 +399,18 @@ if grep -qE "^zfs0 UUID=" /mnt/check/etc/crypttab 2>/dev/null \
   pass "crypttab identifies containers by LUKS UUID (device-name independent)"
 else
   fail "crypttab does not use UUID= — boot would depend on unstable device names"
+fi
+if [[ "$SMOKE_SWAP" == "ephemeral" ]]; then
+  want_swap_key=512
+  [[ "$SMOKE_SWAP_CIPHER" == "xchacha12,aes-adiantum-plain64" ]] && want_swap_key=256
+  want_swap="cipher=$SMOKE_SWAP_CIPHER,size=$want_swap_key,sector-size=$SMOKE_SWAP_SECTOR_SIZE"
+  if grep -qE '^swap[[:space:]]+[^[:space:]]+[[:space:]]+/dev/urandom[[:space:]]' \
+       /mnt/check/etc/crypttab 2>/dev/null \
+     && grep -qF "$want_swap" /mnt/check/etc/crypttab 2>/dev/null; then
+    pass "ephemeral swap crypttab carries $want_swap"
+  else
+    fail "ephemeral swap crypttab missing /dev/urandom + $want_swap"
+  fi
 fi
 
 # Login user from the profile: exists, in sudo, key installed, password set.
