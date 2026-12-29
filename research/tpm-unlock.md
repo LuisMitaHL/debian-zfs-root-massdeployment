@@ -159,7 +159,7 @@ pieces.
 
 Expect the normal GRUB -> kernel path, then **no passphrase prompt**. The Clevis loop starts
 alongside `cryptsetup`'s askpass, finds the token, unseals it, and writes the key into the
-passfifo. On a serial console the prompt may appear briefly; it should clear on its own.
+passfifo. On the local console the prompt may appear briefly; it should clear on its own.
 
 If it does not clear:
 

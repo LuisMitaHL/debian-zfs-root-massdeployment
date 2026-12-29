@@ -225,7 +225,6 @@ USERNAME="smokeuser"
 USER_PASSWORD_HASH='$USER_HASH'
 USER_AUTHORIZED_KEYS="$WORK/user_key.pub"
 ADDRESS="dhcp"
-SERIAL_CONSOLE="ttyS0,115200"
 EOF
 
 # --------------------------------------------------------------------- dry run
@@ -424,6 +423,12 @@ if grep -qE '^sudo:[^:]*:[^:]*:.*smokeuser' /mnt/check/etc/group 2>/dev/null; th
 else
   fail "smokeuser is not in sudo (is sudo in golden-packages.list?)"
 fi
+if [[ "$(stat -c %a /mnt/check/etc/sudoers.d/90-smokeuser 2>/dev/null)" == "440" ]] \
+   && grep -qxF 'smokeuser ALL=(ALL:ALL) NOPASSWD:ALL' /mnt/check/etc/sudoers.d/90-smokeuser 2>/dev/null; then
+  pass "smokeuser has NOPASSWD sudo rule"
+else
+  fail "smokeuser NOPASSWD sudo rule missing or wrong mode"
+fi
 if [[ -s /mnt/check/home/smokeuser/.ssh/authorized_keys ]] \
    && grep -q "$(cut -d' ' -f2 "$WORK/user_key.pub")" \
      /mnt/check/home/smokeuser/.ssh/authorized_keys; then
@@ -474,17 +479,17 @@ else
   fail "no usable /boot/grub/grub.cfg — the machine would not boot (missing update-grub?)"
 fi
 
-# 2. The command line. nohibernate is a hard requirement (DESIGN.md §8.1); console=ttyS0 is what
-#    makes a headless machine (and this test) observable.
+# 2. The command line. nohibernate is a hard requirement (DESIGN.md §8.1); serial console
+#    support is intentionally absent.
 if grep -qs 'nohibernate' /mnt/check/boot/grub/grub.cfg; then
   pass "kernel command line carries nohibernate"
 else
   fail "nohibernate missing from the kernel command line"
 fi
-if grep -qs 'console=ttyS0,115200' /mnt/check/boot/grub/grub.cfg; then
-  pass "kernel command line carries console=ttyS0,115200"
+if grep -qE 'console=ttyS|GRUB_TERMINAL=.*serial|GRUB_SERIAL_COMMAND=' /mnt/check/boot/grub/grub.cfg; then
+  fail "kernel/GRUB config unexpectedly enables a serial console"
 else
-  fail "SERIAL_CONSOLE was set but is not on the kernel command line"
+  pass "no serial console configured"
 fi
 
 # 3. /etc/crypttab is inert without systemd-cryptsetup: Debian masks cryptdisks.service, and

@@ -207,14 +207,18 @@ echo "==> golden-customize: kernel command line"
 mkdir -p "$TARGET/etc/default/grub.d"
 # nohibernate goes in GRUB_CMDLINE_LINUX_DEFAULT ONLY. grub-mkconfig puts both
 # GRUB_CMDLINE_LINUX and GRUB_CMDLINE_LINUX_DEFAULT on the kernel line, so listing it twice
-# just produced `... ro nohibernate quiet nohibernate`. Per-machine parameters (serial
-# console, zswap) are appended by zfs-stamp.sh into /etc/default/grub.d/99-zfs-stamp.cfg.
+# just produced `... ro nohibernate quiet nohibernate`. Per-machine parameters (zswap)
+# are appended by zfs-stamp.sh into /etc/default/grub.d/99-zfs-stamp.cfg.
+# Debian's /etc/default/grub ships `quiet`; strip it so boot and error messages stay visible
+# on the local console.
 cat > "$TARGET/etc/default/grub.d/99-zfs-root.cfg" <<'EOF'
 # nohibernate is mandatory (DESIGN.md §8.1) — never remove it from this line.
 # init_on_alloc=0: skip zeroing heap on alloc (throughput; default-on in Debian).
 # zfs.zfs_txg_timeout=30: sync a transaction group every 30 s instead of 5 s
 # (fewer txgs, better streaming throughput; larger loss window on power loss).
-GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT nohibernate init_on_alloc=0 zfs.zfs_txg_timeout=30"
+GRUB_CMDLINE_LINUX="$(printf ' %s ' "$GRUB_CMDLINE_LINUX" | sed 's/ quiet / /g; s/  */ /g; s/^ //; s/ $//')"
+GRUB_CMDLINE_LINUX_DEFAULT="$(printf ' %s ' "$GRUB_CMDLINE_LINUX_DEFAULT" | sed 's/ quiet / /g; s/  */ /g; s/^ //; s/ $//')"
+GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT:+$GRUB_CMDLINE_LINUX_DEFAULT }nohibernate init_on_alloc=0 zfs.zfs_txg_timeout=30"
 GRUB_ENABLE_CRYPTODISK=y
 EOF
 

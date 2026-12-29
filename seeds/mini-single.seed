@@ -7,9 +7,6 @@ CIDR=""
 GATEWAY=""
 DNS=""
 
-# Mini PCs usually have a monitor; empty = VGA only.
-SERIAL_CONSOLE=""
-
 # Empty USERNAME = root-only.
 USERNAME=""
 USER_PASSWORD_HASH=""

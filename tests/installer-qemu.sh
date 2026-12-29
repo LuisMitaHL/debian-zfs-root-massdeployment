@@ -1,5 +1,5 @@
 #!/bin/bash
-# Drive the live installer ISO in QEMU over the serial console and stamp ONE disk (mini-PC style).
+# Drive the live installer ISO in QEMU over SSH and stamp ONE disk (mini-PC style).
 #
 #   cdrom   : the installer ISO
 #   vdb     : the target disk (serial=zfstarget -> /dev/disk/by-id/virtio-zfstarget)
@@ -11,8 +11,8 @@
 # carries the payload" model. The ISO's own /usr/local/sbin/zfs-stamp.sh is the same file at
 # release time — build-live.sh installs it from this repository.
 #
-# The live environment has no automation hooks, so this logs in over the serial console and
-# types the commands. Timings are generous on purpose.
+# The live environment has no automation hooks, so this boots to its default live user
+# (user/live) and drives the installer over SSH through QEMU user networking.
 set -u
 
 SCRATCH=/mnt/scratch
@@ -21,8 +21,9 @@ GOLD="$SCRATCH/smoke/out"
 CARRIER="$SCRATCH/carrier.img"
 TARGET="$SCRATCH/single.img"
 REPO="${REPO:-/root/debian-zfs-root}"
-PORT=4560
+SSHPORT=4562
 MPORT=4561
+SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR)
 
 echo "=== preparing the carrier ($(du -sh "$GOLD" 2>/dev/null | cut -f1) of golden data) ==="
 rm -f "$CARRIER"
@@ -54,8 +55,6 @@ HOSTNAME="mini01"
 LUKS_KEYFILE="/media/carrier/luks.key"
 DROPBEAR_AUTHORIZED_KEYS="/media/carrier/dropbear.pub"
 ADDRESS="dhcp"
-# The only way to observe a BIOS boot in this VM. Also what a headless machine wants.
-SERIAL_CONSOLE="ttyS0,115200"
 EOF
 sync
 umount /mnt/carrier
@@ -73,9 +72,10 @@ qemu-system-x86_64 -m 4096 -smp 2 -enable-kvm \
   -drive file="$TARGET",format=raw,if=none,id=target0 \
   -device virtio-blk-pci,drive=target0,serial=zfstarget \
   -drive file="$CARRIER",format=raw,if=virtio \
+  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$SSHPORT-:22 \
+  -device e1000,netdev=net0 \
   -boot order=d \
   -display none -monitor tcp:127.0.0.1:$MPORT,server,nowait \
-  -serial tcp:127.0.0.1:$PORT,server,nowait \
   </dev/null >"$SCRATCH/qemu.err" 2>&1 &
 QPID=$!
 
@@ -90,50 +90,50 @@ wait_port() {
 }
 wait_port "$MPORT" || { echo "no monitor socket"; tail -5 "$SCRATCH/qemu.err"; exit 1; }
 exec 4<>"/dev/tcp/127.0.0.1/$MPORT"
-wait_port "$PORT"  || { echo "no serial socket";  tail -5 "$SCRATCH/qemu.err"; exit 1; }
-exec 3<>"/dev/tcp/127.0.0.1/$PORT"
-cat <&3 > "$SCRATCH/installer.log" &
-CATPID=$!
 
-# Keystrokes. The syslinux menu is accepted with a MONITOR sendkey (a keyboard event, i.e.
-# Enter on the VGA console) — proven, and independent of whether syslinux is on the serial line.
+# Accept the syslinux menu with a MONITOR sendkey (Enter on the VGA console).
 (
   sleep 12; printf 'sendkey ret\n'
   sleep 2;  printf 'sendkey ret\n'
 ) >&4 2>/dev/null &
 
-# Everything after that is typed on the SERIAL console, whose timings are the ones that worked
-# before; they are generous because the live environment takes ~90s to reach a login prompt.
-(
-  sleep 95; printf 'user\n'                       # Debian live default account
-  sleep 14; printf 'live\n'                       # its password
-  sleep 14; printf 'echo ===WHOAMI===; id\n'
-  sleep 7;  printf 'echo ===BYID===; ls -l /dev/disk/by-id/ | tail -20\n'
-  sleep 7;  printf 'echo live | sudo -S mkdir -p /media/carrier\n'
-  sleep 7;  printf 'echo live | sudo -S mount /dev/vdb /media/carrier; ls -l /media/carrier\n'
-  sleep 10; printf 'echo live | sudo -S install -m 0755 /media/carrier/zfs-stamp.sh /usr/local/sbin/zfs-stamp.sh && echo ===SCRIPTREADY===\n'
-  sleep 8;  printf 'echo ===DRYRUN===; echo live | sudo -S /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/mini.conf --seed /media/carrier/mini.seed\n'
-  sleep 45; printf 'echo ===APPLY===; echo live | sudo -S /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/mini.conf --seed /media/carrier/mini.seed --apply --yes\n'
+# Wait for the live environment's SSH server, then run the installer commands over SSH.
+ssh_ready=0
+for (( i = 0; i < 240; i++ )); do
+  kill -0 "$QPID" 2>/dev/null || break
+  if sshpass -p live ssh "${SSH_OPTS[@]}" -p "$SSHPORT" user@127.0.0.1 true 2>/dev/null; then
+    ssh_ready=1
+    break
+  fi
+  sleep 1
+done
+
+if (( ! ssh_ready )); then
+  echo "SSH did not become available" | tee "$SCRATCH/installer.log"
+else
+  sshpass -p live ssh "${SSH_OPTS[@]}" -p "$SSHPORT" user@127.0.0.1 \
+    'echo live | sudo -S mkdir -p /media/carrier && echo live | sudo -S mount /dev/vdb /media/carrier && echo live | sudo -S install -m 0755 /media/carrier/zfs-stamp.sh /usr/local/sbin/zfs-stamp.sh && echo ===SCRIPTREADY===' \
+    >"$SCRATCH/installer.log" 2>&1
+  sshpass -p live ssh "${SSH_OPTS[@]}" -p "$SSHPORT" user@127.0.0.1 \
+    'echo ===DRYRUN===; echo live | sudo -S /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/mini.conf --seed /media/carrier/mini.seed' \
+    >>"$SCRATCH/installer.log" 2>&1
+  sshpass -p live ssh "${SSH_OPTS[@]}" -p "$SSHPORT" user@127.0.0.1 \
+    'echo ===APPLY===; echo live | sudo -S /usr/local/sbin/zfs-stamp.sh --profile /media/carrier/mini.conf --seed /media/carrier/mini.seed --apply --yes' \
+    >>"$SCRATCH/installer.log" 2>&1
   # Diagnostics for the one wart that survives: `zpool export` refuses in the live environment.
   # Everything mount-related is fixed (the "still mounted" warning is gone), so if the export
   # still fails, this dump is what says what is actually holding the pool.
-  sleep 60; printf 'echo ===DIAG===; for c in "zpool status -x" "zfs get -H -o name,mounted,mountpoint -r rpool" "zpool events -H" "dmesg | tail -25" "zpool export rpool"; do echo "--- $c"; echo live | sudo -S sh -c "$c" 2>&1 | tail -10; done; echo ===DIAGDONE===\n'
-) >&3 2>/dev/null &
+  sshpass -p live ssh "${SSH_OPTS[@]}" -p "$SSHPORT" user@127.0.0.1 \
+    'echo ===DIAG===; for c in "zpool status -x" "zfs get -H -o name,mounted,mountpoint -r rpool" "zpool events -H" "dmesg | tail -25" "zpool export rpool"; do echo "--- $c"; echo live | sudo -S sh -c "$c" 2>&1 | tail -10; done; echo ===DIAGDONE===' \
+    >>"$SCRATCH/installer.log" 2>&1
+fi
 
-# Wait for the run to finish rather than sleeping a fixed amount.
-deadline=$(( SECONDS + 1500 ))
-while (( SECONDS < deadline )); do
-  if grep -qaE "installed '[^']+' onto|^\[fail\]|zfs-stamp.sh: (command )?not found|No such file or directory" "$SCRATCH/installer.log"; then break; fi
-  kill -0 "$QPID" 2>/dev/null || break
-  sleep 5
-done
-sleep 10
 printf 'quit\n' >&4
 for _ in $(seq 1 20); do kill -0 "$QPID" 2>/dev/null || break; sleep 1; done
-kill "$QPID" 2>/dev/null; kill "$CATPID" 2>/dev/null; wait "$QPID" 2>/dev/null
+kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null
 
 echo "=== console markers ==="
-grep -aoE "===WHOAMI===|===BYID===|===SCRIPTREADY===|===DRYRUN===|===APPLY===|===DIAG===|===DIAGDONE===|uid=[0-9]+|Plan for|\[ ok \]|\[warn\]|\[fail\]|installed '[^']+' onto|Welcome to Debian|login:" \
+grep -aoE "===SCRIPTREADY===|===DRYRUN===|===APPLY===|===DIAG===|===DIAGDONE===|uid=[0-9]+|Plan for|\[ ok \]|\[warn\]|\[fail\]|installed '[^']+' onto" \
   "$SCRATCH/installer.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | tail -60
 echo "=== verification section ==="
 tr -d '\000' < "$SCRATCH/installer.log" | sed 's/\x1b\[[0-9;]*m//g' \

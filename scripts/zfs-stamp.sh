@@ -59,11 +59,6 @@ SWAP=""
 SWAP_SIZE="4G"
 ADDRESS="dhcp"
 IPV4=""; CIDR=""; GATEWAY=""; DNS=""
-# Serial console for headless machines, e.g. "ttyS0,115200". Empty = VGA only.
-# Normalised to "ttyS<N>,<speed>" by validate_profile; SERIAL_UNIT/SERIAL_SPEED feed GRUB.
-SERIAL_CONSOLE=""
-SERIAL_UNIT=""
-SERIAL_SPEED=""
 LUKS_KEYFILE=""
 DROPBEAR_AUTHORIZED_KEYS=""
 # Optional login user with sudo (empty USERNAME = root-only, as before).
@@ -162,14 +157,13 @@ fi
 if [[ -n "$SEED_FILE" ]]; then
   # A profile is hardware/storage policy only. Per-host settings belong in the seed;
   # reject the old mixed layout instead of silently letting one source win.
-  if grep -qE '^[[:space:]]*(HOSTNAME|ADDRESS|IPV4|CIDR|GATEWAY|DNS|SERIAL_CONSOLE|USERNAME|USER_PASSWORD_HASH|USER_AUTHORIZED_KEYS|USER_SHELL|DROPBEAR_AUTHORIZED_KEYS|LUKS_KEYFILE)=' "$PROFILE_FILE"; then
+  if grep -qE '^[[:space:]]*(HOSTNAME|ADDRESS|IPV4|CIDR|GATEWAY|DNS|USERNAME|USER_PASSWORD_HASH|USER_AUTHORIZED_KEYS|USER_SHELL|DROPBEAR_AUTHORIZED_KEYS|LUKS_KEYFILE)=' "$PROFILE_FILE"; then
     die "profile $PROFILE_FILE sets per-host fields; move them to the seed file ($SEED_FILE)"
   fi
   # Reset per-host defaults so the seed is the sole source of them.
   HOSTNAME=""
   ADDRESS="dhcp"
   IPV4=""; CIDR=""; GATEWAY=""; DNS=""
-  SERIAL_CONSOLE=""; SERIAL_UNIT=""; SERIAL_SPEED=""
   USERNAME=""; USER_PASSWORD_HASH=""; USER_AUTHORIZED_KEYS=""; USER_SHELL="/bin/bash"
   DROPBEAR_AUTHORIZED_KEYS=""
   LUKS_KEYFILE=""
@@ -319,29 +313,6 @@ validate_profile() {
     fi
   fi
 
-  # Serial console. Debian servers are headless, so the LUKS prompt and the boot log have to
-  # be reachable somewhere other than a monitor; GRUB needs the unit and speed separately.
-  if [[ -n "$SERIAL_CONSOLE" ]]; then
-    if [[ "$BOOT_MODE" == "rpi" ]]; then
-      # No GRUB on rpi, so there is no unit number to split out for GRUB's serial command.
-      # serial0 is the firmware's alias for the primary UART (what cmdline.txt uses on the
-      # reference machine); ttyAMA0 (PL011) and ttyS0 (mini-UART) are accepted as concrete
-      # names too.
-      [[ "$SERIAL_CONSOLE" =~ ^(serial0|ttyAMA0|ttyS[0-3])(,([0-9]+))?$ ]] \
-        || die "SERIAL_CONSOLE on rpi must be serial0/ttyAMA0/ttyS0..3[,speed] (got: $SERIAL_CONSOLE)"
-      SERIAL_UNIT=""
-      SERIAL_SPEED="${BASH_REMATCH[3]:-115200}"
-      ok "serial console enabled on $SERIAL_CONSOLE (kernel + getty via serial0 alias)"
-    else
-      [[ "$SERIAL_CONSOLE" =~ ^ttyS([0-3])(,([0-9]+))?$ ]] \
-        || die "SERIAL_CONSOLE must look like 'ttyS0,115200' (got: $SERIAL_CONSOLE)"
-      SERIAL_UNIT="${BASH_REMATCH[1]}"
-      SERIAL_SPEED="${BASH_REMATCH[3]:-115200}"
-      SERIAL_CONSOLE="ttyS${SERIAL_UNIT},${SERIAL_SPEED}"
-      ok "serial console enabled on $SERIAL_CONSOLE (GRUB + kernel + getty)"
-    fi
-  fi
-
   ok "profile is well formed ($n disk(s), topology=$TOPOLOGY, boot=$BOOT_MODE)"
 }
 
@@ -452,7 +423,6 @@ $(if [[ "$SWAP" == "ephemeral" ]]; then
     printf '  swap encryption .. n/a (SWAP=%s)' "$SWAP"
   fi)
   address ......... $ADDRESS ${IPV4:+$IPV4/$CIDR}
-  serial console .. ${SERIAL_CONSOLE:-none (VGA only)}
   login user ...... ${USERNAME:-none (root only)}
 EOF
 
@@ -892,7 +862,10 @@ stage_chroot_config() {
 
   if (( APPLY )); then
     for fs in dev dev/pts proc sys; do mount --rbind "/$fs" "$MNT/$fs"; done
-    mount --make-rslave "$MNT/dev" || true
+    # Make the bind mounts slaves before anything is unmounted. The live host mounts /sys (and
+    # cgroup2) with shared propagation; unmounting a shared peer under $MNT would propagate the
+    # unmount back to the host and tear down /sys/fs/cgroup (which then breaks zfs-zed restart).
+    for fs in dev proc sys; do mount --make-rslave "$MNT/$fs" 2>/dev/null || true; done
   fi
 
   # no-hibernation, unconditionally (see DESIGN.md §8.1)
@@ -1071,17 +1044,8 @@ EOF
     extra_line="$(grep -vE '^[[:space:]]*(#|$)' "$MNT/etc/default/zfs-stamp-cmdline" | tr '\n' ' ')"
     [[ -n "${extra_line// /}" ]] && extras+=("$extra_line")
   fi
-  if [[ -n "$SERIAL_CONSOLE" ]]; then
-    # The LAST console= is /dev/console, i.e. where the initramfs LUKS prompt lands — so
-    # the serial port goes last (on rpi too: CRYPT=yes works there, so the prompt must be
-    # reachable). rpi uses tty1 as the monitor console (Pi convention, matches the
-    # reference machine); x86 uses tty0 so the current VT always shows kernel messages.
-    if [[ "$BOOT_MODE" == "rpi" ]]; then
-      extras+=("console=tty1 console=$SERIAL_CONSOLE")
-    else
-      extras+=("console=tty0 console=$SERIAL_CONSOLE")
-    fi
-  elif [[ "$BOOT_MODE" == "rpi" ]]; then
+  if [[ "$BOOT_MODE" == "rpi" ]]; then
+    # rpi uses tty1 as the monitor console (Pi convention, matches the reference machine).
     extras+=("console=tty1")
   fi
   if ((${#extras[@]})); then cmdline_extra=" ${extras[*]}"; fi
@@ -1089,9 +1053,6 @@ EOF
   if [[ "$BOOT_MODE" == "rpi" ]]; then
     # No GRUB on rpi: the extras reach the kernel through /boot/firmware/cmdline.txt,
     # written by stage_rpi_boot once the initramfs exists — hand them over now.
-    # The serial getty is deliberately NOT enabled here: systemd's getty-generator
-    # creates serial-getty@<dev> from the console= parameters on the kernel command line
-    # at boot, which is the only source of truth when there is no grub.cfg.
     RPI_CMDLINE_EXTRA="$cmdline_extra"
     log "rpi: cmdline extras recorded for cmdline.txt:${cmdline_extra:- (none)}"
   else
@@ -1100,19 +1061,11 @@ EOF
       {
         printf '# Written by zfs-stamp.sh for profile %s — do not edit by hand.\n' "$PROFILE_NAME"
         printf '# Regenerate /boot/grub/grub.cfg with: update-grub\n'
-        printf 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT%s"\n' "$cmdline_extra"
-        if [[ -n "$SERIAL_CONSOLE" ]]; then
-          printf 'GRUB_TERMINAL="console serial"\n'
-          printf 'GRUB_SERIAL_COMMAND="serial --unit=%s --speed=%s"\n' "$SERIAL_UNIT" "$SERIAL_SPEED"
-        fi
+        printf 'GRUB_CMDLINE_LINUX_DEFAULT="$(printf '\'' %%s '\'' "$GRUB_CMDLINE_LINUX_DEFAULT" | sed '\''s/ quiet / /g; s/  */ /g; s/^ //; s/ $//'\'')%s"\n' "$cmdline_extra"
       } > "$MNT/etc/default/grub.d/99-zfs-stamp.cfg"
       log "kernel cmdline extras:${cmdline_extra:- (none)}"
     else
       printf '  would write: %s/etc/default/grub.d/99-zfs-stamp.cfg%s\n' "$MNT" "$cmdline_extra" >&2
-    fi
-
-    if [[ -n "$SERIAL_CONSOLE" ]]; then
-      run chroot "$MNT" systemctl enable "serial-getty@ttyS$SERIAL_UNIT.service"
     fi
   fi
 
@@ -1212,6 +1165,7 @@ stage_dropbear() {
 # Optional login user with sudo. Empty USERNAME = root-only, as before.
 # Sudo membership needs the sudo group, i.e. the sudo package in the golden
 # image (build/golden-packages.list) — usermod fails loudly without it.
+# A drop-in grants the user passwordless sudo (NOPASSWD:ALL).
 stage_user() {
   [[ -n "$USERNAME" ]] || { log "no login user requested (USERNAME empty)"; return 0; }
   stage "Login user '$USERNAME' (sudo)"
@@ -1239,6 +1193,12 @@ stage_user() {
       || die "useradd failed for $USERNAME"
     chroot "$MNT" usermod -aG sudo "$USERNAME" \
       || die "usermod -aG sudo failed — is sudo installed in the golden image?"
+    local sudoers_rel="/etc/sudoers.d/90-$USERNAME"
+    install -m 0440 /dev/null "$MNT$sudoers_rel" \
+      || die "could not create $sudoers_rel (is sudo installed in the golden image?)"
+    printf '%s ALL=(ALL:ALL) NOPASSWD:ALL\n' "$USERNAME" > "$MNT$sudoers_rel"
+    chroot "$MNT" visudo -cf "$sudoers_rel" >/dev/null \
+      || die "invalid sudoers rule $sudoers_rel"
     if [[ -n "$USER_PASSWORD_HASH" ]]; then
       printf '%s:%s\n' "$USERNAME" "$USER_PASSWORD_HASH" | chroot "$MNT" chpasswd -e \
         || die "could not set password for $USERNAME"
@@ -1256,9 +1216,9 @@ stage_user() {
       chroot "$MNT" chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh" \
         || die "could not fix ownership of /home/$USERNAME/.ssh"
     fi
-    ok "user $USERNAME created with sudo"
+    ok "user $USERNAME created with sudo (NOPASSWD)"
   else
-    printf '  would create: user %s (shell %s) in sudo group' "$USERNAME" "$USER_SHELL" >&2
+    printf '  would create: user %s (shell %s) in sudo group with NOPASSWD sudoers' "$USERNAME" "$USER_SHELL" >&2
     [[ -n "$USER_PASSWORD_HASH" ]] && printf ', password from hash' >&2
     [[ -n "$USER_AUTHORIZED_KEYS" ]] && printf ', authorized_keys from %s' "$USER_AUTHORIZED_KEYS" >&2
     printf '\n' >&2
@@ -1333,16 +1293,13 @@ stage_rpi_boot() {
     # cmdline.txt — the rpi replacement for grub.cfg's root=ZFS= line. Everything the
     # initramfs needs is here: root dataset, rootfstype, rootdelay/rootwait (USB disks
     # probe slowly), rw, nohibernate, plus the profile extras (console, zswap params)
-    # computed in stage_chroot_config. Serial console goes LAST: the last console= is
-    # /dev/console, so the LUKS/dropbear prompt lands on the serial port.
+    # computed in stage_chroot_config.
     {
       printf 'root=ZFS=%s/ROOT/debian rootfstype=zfs rootdelay=2 rootwait rw nohibernate' "$POOL"
       printf '%s\n' "$RPI_CMDLINE_EXTRA"
     } > "$fw/cmdline.txt"
 
-    # config.txt — minimal headless-server baseline, stamp-owned (see header above).
-    # enable_uart=1 is required with a serial console: it pins the UART clock, without it
-    # the firmware's core-frequency scaling garbles the baud rate.
+    # config.txt — minimal server baseline, stamp-owned (see header above).
     {
       printf '# Written by zfs-stamp.sh for profile %s — rewritten on every stamp, do not edit.\n' "$PROFILE_NAME"
       printf '# One-off overrides: RPI_CONFIG_EXTRA=<file on carrier> in the profile, or edit\n'
@@ -1350,9 +1307,6 @@ stage_rpi_boot() {
       printf 'arm_64bit=1\n'
       printf 'auto_initramfs=1\n'
       printf 'gpu_mem=64\n'
-      if [[ -n "$SERIAL_CONSOLE" ]]; then
-        printf 'enable_uart=1\n'
-      fi
       if [[ -n "$RPI_CONFIG_EXTRA" ]]; then
         printf '\n[all]\ninclude zfs-stamp-local.txt\n'
       fi
@@ -1386,8 +1340,7 @@ stage_verify() {
   local fw="$MNT/boot/firmware"
   if [[ "$BOOT_MODE" == "rpi" ]]; then
     # The rpi boot contract is cmdline.txt + config.txt + the firmware's fixed filenames.
-    # There is no grub.cfg (stage_grub is a no-op) and no getty symlink to check —
-    # systemd's getty-generator creates serial-getty@<dev> from console= at boot.
+    # There is no grub.cfg (stage_grub is a no-op).
 
     # 1. cmdline.txt must name the root dataset (rpi's replacement for grub.cfg's root=ZFS=).
     if [[ ! -s "$fw/cmdline.txt" ]]; then
@@ -1408,18 +1361,8 @@ stage_verify() {
       bad=1
     fi
 
-    # 3. Serial console, if the profile asked for one.
-    if [[ -n "$SERIAL_CONSOLE" ]]; then
-      if grep -qs "console=$SERIAL_CONSOLE" "$fw/cmdline.txt"; then
-        ok "cmdline.txt carries console=$SERIAL_CONSOLE"
-      else
-        warn "SERIAL_CONSOLE=$SERIAL_CONSOLE is set but not on cmdline.txt"
-        bad=1
-      fi
-    fi
-
-    # 3b. config.txt is owned by the stamp — if arm_64bit/auto_initramfs are gone, someone
-    #     replaced the stamp's file, and the Pi will not boot.
+    # 3. config.txt is owned by the stamp — if arm_64bit/auto_initramfs are gone, someone
+    #    replaced the stamp's file, and the Pi will not boot.
     if grep -qs '^arm_64bit=1' "$fw/config.txt" && grep -qs '^auto_initramfs=1' "$fw/config.txt"; then
       ok "config.txt has arm_64bit=1 and auto_initramfs=1 (stamp-owned file intact)"
     else
@@ -1427,7 +1370,7 @@ stage_verify() {
       bad=1
     fi
 
-    # 3c. The firmware reads ONLY these exact filenames.
+    # 3. The firmware reads ONLY these exact filenames.
     local f
     for f in kernel8.img initramfs8 start4.elf fixup4.dat; do
       if [[ -s "$fw/$f" ]]; then
@@ -1458,21 +1401,6 @@ stage_verify() {
     bad=1
   fi
 
-  # 3. Serial console, if the profile asked for one, must reach all three layers.
-  if [[ -n "$SERIAL_CONSOLE" ]]; then
-    if grep -qs "console=$SERIAL_CONSOLE" "$MNT/boot/grub/grub.cfg"; then
-      ok "kernel line carries console=$SERIAL_CONSOLE"
-    else
-      warn "SERIAL_CONSOLE=$SERIAL_CONSOLE is set but not on the kernel line"
-      bad=1
-    fi
-    if [[ -L "$MNT/etc/systemd/system/getty.target.wants/serial-getty@ttyS$SERIAL_UNIT.service" ]]; then
-      ok "serial getty enabled for ttyS$SERIAL_UNIT"
-    else
-      warn "serial getty NOT enabled for ttyS$SERIAL_UNIT — no login prompt on the serial port"
-      bad=1
-    fi
-  fi
   fi
 
   # 4. The initramfs must be able to unlock the pool. Measured failure mode: zero cryptsetup and
@@ -1704,6 +1632,16 @@ stage_verify() {
       warn "$USERNAME is NOT in sudo — admin access would fail (is sudo in golden-packages.list?)"
       bad=1
     fi
+    local sudoers_rel="/etc/sudoers.d/90-$USERNAME"
+    if [[ -f "$MNT$sudoers_rel" ]] \
+       && [[ "$(stat -c %a "$MNT$sudoers_rel" 2>/dev/null)" == "440" ]] \
+       && grep -qxF "$USERNAME ALL=(ALL:ALL) NOPASSWD:ALL" "$MNT$sudoers_rel" \
+       && chroot "$MNT" visudo -cf "$sudoers_rel" >/dev/null 2>&1; then
+      ok "$USERNAME has NOPASSWD sudo rule"
+    else
+      warn "$USERNAME missing/invalid NOPASSWD sudo rule ($sudoers_rel)"
+      bad=1
+    fi
     if [[ -n "$USER_AUTHORIZED_KEYS" ]]; then
       if [[ -s "$MNT/home/$USERNAME/.ssh/authorized_keys" ]]; then
         ok "$USERNAME has an authorized_keys"
@@ -1764,6 +1702,65 @@ stage_verify() {
 # Leaving the root dataset mounted is not merely untidy. `stage_finish` then rewrites its
 # `mountpoint` to `/`, so ZFS still thinks the dataset lives at `/` while it is actually mounted
 # at $MNT — and `zpool export` tries to unmount `/`. That is the real reason the export failed.
+#
+#   4. Mounts made under $MNT propagate into OTHER mount namespaces when the host's `/` is
+#      shared (systemd services with PrivateMounts=yes, e.g. systemd-udevd and systemd-logind,
+#      keep private copies of the mount tree). `zfs unmount` in the main namespace does not
+#      detach those copies; `zpool export` still reports "pool is busy" with nothing visible in
+#      /proc/mounts. Clear them inside each namespace too, using `zfs unmount` for datasets.
+unmount_target_namespaces() {
+  local mi pid ns self_ns
+  local -A seen=()
+  self_ns="$(readlink /proc/self/ns/mnt 2>/dev/null || true)"
+
+  for mi in /proc/[0-9]*/mountinfo; do
+    [[ -r "$mi" ]] || continue
+    awk -v p="$MNT" '$5 ~ ("^" p "(/|$)") { found=1; exit } END { exit !found }' \
+      "$mi" 2>/dev/null || continue
+    pid="${mi#/proc/}"; pid="${pid%/mountinfo}"
+    ns="$(readlink "/proc/$pid/ns/mnt" 2>/dev/null || true)"
+    [[ -n "$ns" && "$ns" != "$self_ns" ]] || continue
+    [[ -z "${seen[$ns]:-}" ]] || continue
+    seen[$ns]=1
+
+    if ! command -v nsenter >/dev/null 2>&1; then
+      warn "nsenter not found; stale mounts may remain in mount namespace of pid $pid"
+      continue
+    fi
+
+    if ! nsenter -t "$pid" -m -- bash -s -- "$MNT" <<'EOS' 2>/dev/null
+set +e
+mnt="$1"
+for pass in 1 2 3; do
+  # Non-ZFS mounts under mnt, deepest first.
+  while read -r mp; do
+    [ -n "$mp" ] || continue
+    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+  done < <(awk -v p="$mnt" '
+    $5 ~ ("^" p "(/|$)") && $0 !~ / - zfs / { print length($5), $5 }
+  ' /proc/self/mountinfo | sort -rn | cut -d" " -f2-)
+
+  # ZFS datasets under mnt, by dataset name (never `umount` a ZFS mountpoint).
+  while read -r ds; do
+    [ -n "$ds" ] || continue
+    zfs unmount -f "$ds" 2>/dev/null || true
+  done < <(awk -v p="$mnt" '
+    $5 ~ ("^" p "(/|$)") && $0 ~ / - zfs / {
+      split($0, a, " - "); split(a[2], b, " "); print length($5), b[2]
+    }
+  ' /proc/self/mountinfo | sort -rn | cut -d" " -f2-)
+
+  awk -v p="$mnt" '$5 ~ ("^" p "(/|$)") { found=1; exit } END { exit found ? 0 : 1 }' \
+    /proc/self/mountinfo || break
+  sleep 1
+done
+EOS
+    then
+      warn "could not clear stale mounts in mount namespace of pid $pid"
+    fi
+  done
+}
+
 unmount_target() {
   local m f pass
   # Several passes on purpose. ZFS refuses to unmount a dataset while anything is mounted beneath
@@ -1786,6 +1783,9 @@ unmount_target() {
     [[ -z "$(awk -v p="$MNT" '$2 ~ ("^" p "(/|$)") { print $2 }' /proc/mounts)" ]] && break
     sleep 1
   done
+
+  # Copies propagated into other mount namespaces (see trap 4 above).
+  unmount_target_namespaces
 }
 
 stage_finish() {
@@ -1861,8 +1861,9 @@ stage_finish() {
       warn "could not export $POOL after 5 attempts: ${err:-unknown error}"
       [[ -n "${left// /}" ]] && warn "cause: mounts still attached under $MNT: $left"
       warn "the target still boots regardless (no altroot, crash-consistent import)"
-      warn "to diagnose: zpool status -x; zfs get -H -o name,mounted,mountpoint -r $POOL"
-      warn "             dmesg | tail -20; grep -r . /proc/*/cwd 2>/dev/null | grep $MNT"
+      warn "to diagnose: zpool status -x; zfs get -r mounted,mountpoint $POOL"
+      warn "             zfs mount; pgrep -a zed; lsof /dev/zfs 2>/dev/null"
+      warn "             find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/fd -lname '$MNT*' 2>/dev/null"
     fi
   else
     printf '  would run: zpool export %s\n' "$POOL" >&2
@@ -1987,7 +1988,7 @@ stage_grub() {
   # modules — it does NOT write /boot/grub/grub.cfg. Without grub-mkconfig, GRUB finds no menu,
   # falls back to its own command prompt, and the machine never starts. This must run AFTER
   # stage_chroot_config has written /etc/default/grub.d/99-zfs-stamp.cfg, because that file is
-  # what carries root=ZFS=, nohibernate, zswap and the serial console onto the kernel line.
+  # what carries root=ZFS=, nohibernate and zswap onto the kernel line.
   run chroot "$MNT" update-grub
 
   if (( APPLY )); then
@@ -2078,6 +2079,7 @@ cleanup_on_exit() {
     umount "$MNT/boot/efi" 2>/dev/null || true
     umount "$MNT/boot/firmware" 2>/dev/null || true
     for fs in sys proc dev/pts dev; do umount -R "$MNT/$fs" 2>/dev/null || true; done
+    unmount_target_namespaces 2>/dev/null || true
   fi
   start_zfs_zed_if_stopped
   cleanup_hostid_files

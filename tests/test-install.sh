@@ -104,6 +104,26 @@ check_eq "already-mounted carrier found" \
   "$CARRIER_MOUNT|$GOLDEN_STREAM|$BOOT_PAYLOAD" \
   "$TMP/carrier-mount|$TMP/carrier-mount/rpool.stream.zst|$TMP/carrier-mount/boot.tar.zst"
 
+mkdir -p "$TMP/keycarrier"
+: > "$TMP/keycarrier/rpool.stream.zst"; : > "$TMP/keycarrier/boot.tar.zst"
+printf 'ssh-ed25519 AAAAuser\n' > "$TMP/keycarrier/authorized_keys"
+printf 'ssh-ed25519 AAAAdropbear\n' > "$TMP/keycarrier/dropbear_authorized_keys"
+USER_AUTHORIZED_KEYS=""; DROPBEAR_AUTHORIZED_KEYS=""
+GOLDEN_STREAM="$TMP/keycarrier/rpool.stream.zst"
+BOOT_PAYLOAD="$TMP/keycarrier/boot.tar.zst"
+prompt_carrier >/dev/null 2>&1
+check_eq "carrier detects user authorized_keys" \
+  "$USER_AUTHORIZED_KEYS" "$TMP/keycarrier/authorized_keys"
+check_eq "carrier detects dropbear authorized_keys" \
+  "$DROPBEAR_AUTHORIZED_KEYS" "$TMP/keycarrier/dropbear_authorized_keys"
+
+USER_AUTHORIZED_KEYS="/seed/authorized_keys"
+DROPBEAR_AUTHORIZED_KEYS="/seed/dropbear_authorized_keys"
+detect_carrier_keys "$TMP/keycarrier"
+check_eq "carrier keys do not override seed paths" \
+  "$USER_AUTHORIZED_KEYS|$DROPBEAR_AUTHORIZED_KEYS" \
+  "/seed/authorized_keys|/seed/dropbear_authorized_keys"
+
 # --------------------------------------------------------------------- seed loading
 mkdir -p "$TMP/seeddir/keys"
 printf 'secret' > "$TMP/seeddir/keys/luks.key"
@@ -114,7 +134,6 @@ IPV4="192.0.2.5"
 CIDR="24"
 GATEWAY="192.0.2.1"
 DNS="192.0.2.53"
-SERIAL_CONSOLE="ttyS0,115200"
 USERNAME=""
 USER_PASSWORD_HASH=""
 USER_AUTHORIZED_KEYS=""
@@ -169,7 +188,7 @@ OUT_DIR="$TMP/out"
 PROFILE_OUT=""; SEED_OUT=""
 PROFILE_NAME=""
 HOSTNAME="newhost"; ADDRESS="static"; IPV4="192.0.2.9"; CIDR="24"
-GATEWAY="192.0.2.1"; DNS="192.0.2.53"; SERIAL_CONSOLE="ttyS0,115200"
+GATEWAY="192.0.2.1"; DNS="192.0.2.53"
 USERNAME="admin"; USER_PASSWORD_HASH='$6$x$y'; USER_AUTHORIZED_KEYS=""
 USER_SHELL="/bin/bash"; DROPBEAR_AUTHORIZED_KEYS=""; LUKS_KEYFILE=""
 LUKS_PASSPHRASE="passphrase-test"
@@ -188,6 +207,7 @@ check_ok "profile has LUKS sector size" grep -Eq '^LUKS_SECTOR_SIZE="?4096"?$' "
 check_ok "profile has GOLDEN_STREAM" grep -q '^GOLDEN_STREAM=' "$PROFILE_OUT"
 check_ok "profile has BOOT_PAYLOAD" grep -q '^BOOT_PAYLOAD=' "$PROFILE_OUT"
 check_fail "seed has no hardware CRYPT" grep -q '^CRYPT=' "$SEED_OUT"
+check_fail "seed has no serial console setting" grep -q '^SERIAL_CONSOLE=' "$SEED_OUT"
 check_ok "seed has HOSTNAME" grep -Eq '^HOSTNAME="?newhost"?$' "$SEED_OUT"
 check_ok "seed points at generated LUKS key" \
   grep -Eq "^LUKS_KEYFILE=\"?$OUT_DIR/luks.key\"?$" "$SEED_OUT"

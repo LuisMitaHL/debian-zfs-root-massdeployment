@@ -287,7 +287,7 @@ docker run --rm --privileged \
       --firmware-chroot true \
       --memtest none \
       --uefi-secure-boot disable \
-      --bootappend-live "boot=live components console=tty0 console=ttyS0,115200"
+      --bootappend-live "boot=live components"
 
     # The GRUB config.cfg does `loadfont $font`. Debian GRUB is built with
     # feature_default_font_path, so $font is the *name* "unicode", which GRUB resolves to

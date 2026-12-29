@@ -7,9 +7,6 @@ CIDR=""
 GATEWAY=""
 DNS=""
 
-# serial0 is the firmware alias for the primary UART (ttyAMA0/ttyS0 also accepted).
-SERIAL_CONSOLE="serial0,115200"
-
 # Optional login user with sudo (empty = root-only).
 # Test credential — change USER_PASSWORD_HASH for production (openssl passwd -6).
 USERNAME="operator"

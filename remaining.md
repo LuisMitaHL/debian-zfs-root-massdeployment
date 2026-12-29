@@ -56,8 +56,8 @@ The ISO is **static**; the golden image and per-host profiles live on a second p
 | `profiles/` | profile schema + 3 examples (shell fragments, sourced) |
 | `pick-disks.sh` | fills a profile's `DISKS` from `/dev/disk/by-id` (also at `/root` on the live ISO) |
 | `tests/smoke-stamp.sh` | stamps loop disks inside the VM (fastest, least convincing) |
-| `tests/installer-qemu.sh` | **drives the real installer ISO in QEMU/BIOS over serial** |
-| `tests/boot-stamped.sh` | **boots a stamped image in QEMU/BIOS, answers LUKS over serial** |
+| `tests/installer-qemu.sh` | **drives the real installer ISO in QEMU/BIOS over SSH** |
+| `tests/boot-stamped.sh` | **boots a stamped image in QEMU/BIOS, answers LUKS on the VGA console** |
 | `tests/inspect-stamped.sh` | assembles a stamped image offline and dumps its boot-critical config |
 
 Build artifacts (not in git, large): `out/debian-zfs-installer.iso` (~998 MB),
@@ -100,8 +100,8 @@ incus exec zfstest -- bash /root/debian-zfs-root/tests/boot-stamped.sh
 ```
 
 Tools already installed in the VM: `qemu-system-x86`, `ovmf`, `mmdebstrap`, `zfs-dkms` +
-`zfsutils-linux` (2.4.4 from trixie-backports), `mdadm`, `cryptsetup`, `grub-*`. Serial
-consoles are driven with pure bash `/dev/tcp` (no `socat`).
+`zfsutils-linux` (2.4.4 from trixie-backports), `mdadm`, `cryptsetup`, `grub-*`. The VGA
+console is read with QEMU monitor `screendump` + `tesseract`; SSH uses `sshpass`.
 
 **Always check for leftover state before rebuilding.** A stale `rpool` import, a stray
 `/dev/mapper/zfs0`, or a leftover loop device will make `build-golden.sh` refuse to run
@@ -127,11 +127,11 @@ Every row below was executed; the evidence is a log or console capture in the VM
 5. **A stamped machine BOOTS.** This was the last unknown and it now works, measured end to end:
 
    ```
-   GRUB menu (on serial)  ->  Loading Linux 6.12.107+deb13-amd64
-   Please unlock disk zfs0:            <- passphrase typed over serial
+   GRUB menu  ->  Loading Linux 6.12.107+deb13-amd64
+   Please unlock disk zfs0:            <- passphrase typed on the console
    cryptsetup: zfs0: set up successfully
    ... root=ZFS=rpool/ROOT/debian mounts, systemd starts
-   Debian GNU/Linux 13 mini01 ttyS0
+   Debian GNU/Linux 13 mini01
    mini01 login:                        <- t = 24 s from power-on
    ```
 
@@ -156,8 +156,7 @@ Every row below was executed; the evidence is a log or console capture in the VM
     just from the console. One boot produced:
 
     ```
-    Kernel command line: … root=ZFS=rpool/ROOT/debian ro quiet nohibernate zswap.enabled=1 \
-                             console=tty0 console=ttyS0,115200
+    Kernel command line: … root=ZFS=rpool/ROOT/debian ro quiet nohibernate zswap.enabled=1
     zswap: loaded using pool lzo/zsmalloc
     systemd-makefs: /dev/mapper/swap successfully formatted as swap
     systemd[1]: Activated swap dev-mapper-swap.swap - /dev/mapper/swap.
@@ -165,8 +164,8 @@ Every row below was executed; the evidence is a log or console capture in the VM
 
     That single excerpt validates five separate pieces of plumbing at once: `update-grub` derived
     `root=ZFS=`, `nohibernate` reached the kernel, `zswap.enabled=1` was read out of
-    `/etc/default/zfs-stamp-cmdline` by the stamp script, the serial console is configured, the
-    bogus `zswap.compressor=zstd` is gone, and **`systemd-cryptsetup` really does create and
+    `/etc/default/zfs-stamp-cmdline` by the stamp script, the bogus
+    `zswap.compressor=zstd` is gone, and **`systemd-cryptsetup` really does create and
     activate the ephemeral encrypted swap**. Dependency failures and `Timed out waiting` lines in
     that boot: **0** (it was 1 + 1 before the fix).
 
@@ -228,7 +227,7 @@ for the squashfs. Two things to know:
 1. **The payload as shipped cannot find its root filesystem.** It contains `tftpboot/` (pxelinux
    + kernel + initrd) and `debian-live/live/filesystem.squashfs`, but the kernel command line
    baked into `tftpboot/live.cfg` is only
-   `append boot=live components console=tty0 console=ttyS0,115200` — **no transport parameter** —
+   `append boot=live components` — **no transport parameter** —
    and the squashfs is not inside `tftpboot/`. Add
    `fetch=http://<server>/<path>/filesystem.squashfs` (`live-boot(7)` documents `fetch=URL`).
    Do **not** follow the Live Manual's NFS recipe: it uses `--net-root-*` flags that trixie's
@@ -313,7 +312,7 @@ Best remaining leads, in order, for whoever picks this up (~15 min per installer
 ### 5.6 The server class boots (2026-09-18) — including single-disk
 
 The mirror profile (mdadm RAID1 `/boot`, zram, `BOOT_MODE=both`) stamps and boots in
-QEMU/BIOS: GRUB → kernel → two LUKS prompts (both answered over serial) → login,
+QEMU/BIOS: GRUB → kernel → two LUKS prompts (both answered on the VGA console) → login,
 and with one disk detached it boots degraded to a login as well (`zpool status`
 DEGRADED, mirror with one ONLINE member). `tests/boot-stamped.sh` takes extra images
 (`server0.img PASS server1.img`); the LUKS-prompt loop already answers N prompts.
@@ -391,7 +390,7 @@ Each of these cost a debugging cycle and is verified.
    (`config/hooks/normal/*.hook.chroot`), not from the package list, so shim configures first.
    Bonus: ZFS then comes only from backports (2.4.4).
 10. **`--bootappend-live` REPLACES the entire live cmdline.** Its default is
-    `boot=live components quiet splash`. Passing only `console=tty0 console=ttyS0,115200`
+    `boot=live components quiet splash`. Passing only `quiet splash` or `console=tty0`
     **deletes `boot=live`**, and the kernel panics with
     `Attempted to kill init! exitcode=0x00000100`. Always pass the complete string.
 11. **GRUB needs the font at `$prefix/fonts/unicode.pf2`**, but live-build ships it at

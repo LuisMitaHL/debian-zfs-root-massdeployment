@@ -5,7 +5,7 @@
 # installer reads these values as defaults and asks for everything else.
 #
 # This file is sourced as shell. It must contain ONLY per-machine settings:
-# hostname, network, serial console, login user/keys, dropbear unlock key and
+# hostname, network, login user/keys, dropbear unlock key and
 # optional LUKS keyfile. Disk layout and encryption policy belong in a profile.
 
 HOSTNAME="debian-zfs"
@@ -16,9 +16,6 @@ IPV4=""
 CIDR=""
 GATEWAY=""
 DNS=""
-
-# Serial console, e.g. "ttyS0,115200". Empty = VGA/monitor only.
-SERIAL_CONSOLE=""
 
 # Login user with sudo. Empty USERNAME = root-only.
 USERNAME="admin"

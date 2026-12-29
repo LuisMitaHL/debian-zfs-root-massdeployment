@@ -151,19 +151,6 @@ while the stamping script reported success.
 `update-grub` must run **after** the per-machine command line is written, and is verified by the
 `stage_verify` stage before the script is allowed to report success.
 
-### 5.2 Serial console (headless machines)
-
-Servers rarely have a monitor, and the LUKS prompt plus the boot log have to be reachable. The
-`SERIAL_CONSOLE` seed key (`ttyS0,115200`) sets three layers: the kernel command line
-(`console=tty0 console=ttyS0,115200` — `tty0` first so a monitor still shows kernel messages,
-while `/dev/console`, and therefore the LUKS askpass prompt, is the serial port), GRUB
-(`GRUB_TERMINAL="console serial"`), and a `serial-getty@ttyS0` login prompt on the installed
-system.
-
-Without it the LUKS prompt is written to the VGA console only, and the sole way in is
-`dropbear` in the initramfs. It is also what makes an automated QEMU boot test possible at all:
-there is no way to observe a VGA-only boot without a framebuffer capture.
-
 ## 6. ZFS
 
 - **Source:** `trixie-backports` (`zfs-dkms`, `zfsutils-linux`, `zfs-initramfs`, `zfs-zed`
@@ -330,8 +317,8 @@ device — with **no extra passphrase** and no interaction with the dropbear pro
    (the documented way to disable the device). Verified: no `/etc` file → `dev-zram0.swap` is
    generated; comment-only `/etc` file → nothing is generated.
 
-Emit `console=ttyS0` (see §5.2) on headless machines, or the swap/zram failures above are
-invisible until someone attaches a monitor.
+On a headless machine the LUKS prompt and swap/zram failures are invisible without a monitor;
+configure `dropbear` or Clevis-TPM2 for remote unlock and use the journal after boot.
 
 ### 8.1 No-hibernation provisions (mandatory)
 
@@ -433,15 +420,15 @@ Run from the live environment on x86_64, or from an already-booted aarch64 Pi he
 8. `grub-install` to **every** disk; one `efibootmgr` entry per disk (UEFI) and `EF02` for BIOS.
 9. **`update-grub`** — see §5.1. Without this the target has no menu and does not boot.
 10. Write the hardware profile values (swap/zram variant, kernel command line) and per-machine
-    seed values (hostname, address, serial console, optional login user with sudo).
+    seed values (hostname, address, optional login user with passwordless sudo).
 11. **`stage_verify`: refuse to report success on a target that cannot boot.** Checks that
-    `grub.cfg` exists and names `root=ZFS=<pool>/ROOT/debian`, that `nohibernate` and the serial
-    console are on the kernel line, that the initramfs contains cryptsetup/cryptroot/dropbear
+    `grub.cfg` exists and names `root=ZFS=<pool>/ROOT/debian`, that `nohibernate` is on the
+    kernel line, that the initramfs contains cryptsetup/cryptroot/dropbear
     plus a dropbear host key, that each `crypttab` entry is keyed by LUKS UUID and matches the
     configured cipher/sector size (including the ephemeral-swap cipher options),
     that Adiantum modules are present in the target kernel/initramfs when selected, that
     `/etc/hostid` is per-machine, that `systemd-cryptsetup` is installed, that the zram
-    configuration matches the class, and that the login user (if any) exists with sudo.
+    configuration matches the class, and that the login user (if any) exists with NOPASSWD sudo.
     A green `[ ok ] installed` now implies all of that.
 12. Seal identity at first boot (§11), then verify (§12).
 
@@ -469,7 +456,7 @@ silently defeat host verification. Scrub before sending the stream:
   profile plus a per-machine seed.
 - **Variation axes** — hardware profile: pool topology, device list, ESP layout, bootloader
   targets, swap/zram variant, LUKS on/off/cipher/sector; per-machine seed: hostname,
-  addressing, serial console, login user and keys, dropbear/LUKS unlock material.
+  addressing, login user and keys, dropbear/LUKS unlock material.
 - **Updates: in-place `unattended-upgrades`.** Re-stamping is reserved for major upgrades
   (e.g. Debian 14), where machines are rebuilt from a new golden image.
 - **Keep 2–3 kernels in `/boot`.** This is the mitigation for the one sharp edge of putting

@@ -2,7 +2,7 @@
 
 A **profile** describes hardware and storage policy: disks, pool topology, firmware mode,
 encryption/swap choices. A **seed** describes one specific machine: its hostname, network
-configuration, serial console, login user/keys, remote-unlock keys and optional LUKS keyfile.
+configuration, login user/keys, remote-unlock keys and optional LUKS keyfile.
 
 `scripts/zfs-stamp.sh` takes a profile with `--profile` and a seed with `--seed`:
 
@@ -28,8 +28,7 @@ contain `$` characters.
 | `HOSTNAME` | required | target hostname (DNS label) |
 | `ADDRESS` | `dhcp` | `dhcp` or `static`; applied via `systemd-networkd` |
 | `IPV4`, `CIDR`, `GATEWAY`, `DNS` | empty | required when `ADDRESS=static` |
-| `SERIAL_CONSOLE` | empty | x86: `ttyS0,115200`; rpi: `serial0,115200` (also `ttyAMA0`/`ttyS0`) — GRUB/kernel/getty console |
-| `USERNAME` | empty | login user to create with sudo; empty = root-only |
+| `USERNAME` | empty | login user to create with passwordless sudo; empty = root-only |
 | `USER_PASSWORD_HASH` | empty | crypt hash (`openssl passwd -6`), never plaintext |
 | `USER_AUTHORIZED_KEYS` | empty | path to public-key file installed as `~/.ssh/authorized_keys` |
 | `USER_SHELL` | `/bin/bash` | login shell (absolute path) |
@@ -45,7 +44,7 @@ The live ISO puts `zfs-install.sh` and the `install.seed` template in the live u
 directory (`/home/user/`). The script:
 
 1. loads the seed as defaults/placeholders;
-2. asks for hostname, serial console, network mode/static addressing;
+2. asks for hostname, network mode/static addressing;
 3. lists whole disks from `/dev/disk/by-id` and lets you mark them (numbers/ranges/all),
    then immediately derives `single` vs `server` and suggests `mirror`/`raidz1`/`raidz2`;
 4. asks BIOS/UEFI/both (defaulting from the booted firmware);

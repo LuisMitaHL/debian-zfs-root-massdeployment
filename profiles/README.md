@@ -4,7 +4,7 @@ A **profile** describes hardware and storage policy: which disks, which pool top
 which firmware, whether and how it is encrypted, swap policy. It is reusable across machines
 of the same hardware class.
 
-A **seed** describes one specific machine: hostname, network configuration, serial console,
+A **seed** describes one specific machine: hostname, network configuration,
 login user/keys, dropbear unlock key and optional LUKS keyfile. See
 [`../seeds/README.md`](../seeds/README.md) for the seed schema and examples.
 
@@ -57,7 +57,7 @@ parser to install and nothing to break offline.
 | `BOOT_PAYLOAD` | `/media/carrier/boot.tar.zst` | kernel+initramfs payload for ext4 `/boot`; unused on `rpi`; interactive installer writes the detected carrier path |
 | `RPI_CONFIG_EXTRA` | empty | `rpi` only: file on the carrier installed as `zfs-stamp-local.txt` on the firmware partition and pulled into the stamp-owned `config.txt` via the firmware's `include` directive |
 
-Per-machine keys (`HOSTNAME`, `ADDRESS`, `IPV4`, `CIDR`, `GATEWAY`, `DNS`, `SERIAL_CONSOLE`,
+Per-machine keys (`HOSTNAME`, `ADDRESS`, `IPV4`, `CIDR`, `GATEWAY`, `DNS`,
 `USERNAME`, `USER_PASSWORD_HASH`, `USER_AUTHORIZED_KEYS`, `USER_SHELL`,
 `DROPBEAR_AUTHORIZED_KEYS`, `LUKS_KEYFILE`) belong in a **seed file**, not a profile — see
 [`../seeds/README.md`](../seeds/README.md).
@@ -111,20 +111,6 @@ for `USERNAME`, `USER_PASSWORD_HASH`, `USER_AUTHORIZED_KEYS`, `USER_SHELL` and
 `DROPBEAR_AUTHORIZED_KEYS`. Password hashes are generated with `openssl passwd -6` and must
 be single-quoted because they contain `$`.
 
-### `SERIAL_CONSOLE` (headless machines)
-
-This is a seed field: `SERIAL_CONSOLE="ttyS0,115200"` sets all three layers on x86:
-
-1. the kernel command line (`console=tty0 console=ttyS0,115200` — `tty0` first so a monitor, if
-   present, still shows kernel messages, while `/dev/console` and therefore the LUKS prompt is
-   the serial port);
-2. GRUB (`GRUB_TERMINAL="console serial"`), so the menu and the GRUB shell are usable remotely;
-3. a `serial-getty@ttyS0.service` login prompt on the installed system.
-
-Without it the prompt is written to the VGA console only, and the *only* way in is
-`dropbear` in the initramfs. Note that VGA-only also makes automated boot testing blind: there
-is no way to observe the boot without a framebuffer capture.
-
 ## Raspberry Pi (`BOOT_MODE=rpi`)
 
 The Pi 4 B is a different boot world; `rpi` switches the stamp to it while keeping every
@@ -159,10 +145,6 @@ other stage (pool, receive, LUKS flag, user, verify) shared:
   profile. The golden stream is received under that name and the boot files reference it;
   preflight refuses to run if `$POOL` is already imported on the helper. The stamp also saves
   and restores the helper's own `/etc/hostid` after creating the target pool.
-- **Serial console** uses `serial0` (the firmware alias for the primary UART) —
-  `SERIAL_CONSOLE="serial0,115200"`; `enable_uart=1` is added to `config.txt`
-  automatically, and the serial getty comes from systemd's getty-generator reading
-  `console=` at boot (there is no getty symlink to verify at stamp time).
 
 ## Rules the script enforces
 
@@ -185,4 +167,4 @@ other stage (pool, receive, LUKS flag, user, verify) shared:
   six-disk raidz2.
 - [`rpi4-usb.conf`](rpi4-usb.conf) + [`../seeds/rpi4-usb.seed`](../seeds/rpi4-usb.seed) —
   Raspberry Pi 4 B, stock Pi firmware (MBR, no GRUB), USB SSD, no LUKS by default, zram-only
-  swap, serial console on `serial0`.
+  swap.

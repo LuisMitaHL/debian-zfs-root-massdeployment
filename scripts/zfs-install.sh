@@ -25,7 +25,6 @@ IPV4=""
 CIDR=""
 GATEWAY=""
 DNS=""
-SERIAL_CONSOLE=""
 USERNAME=""
 USER_PASSWORD_HASH=""
 USER_AUTHORIZED_KEYS=""
@@ -279,12 +278,27 @@ carrier_has_golden() {
   [[ -d "$mp" && -r "$mp/rpool.stream.zst" && -r "$mp/boot.tar.zst" ]]
 }
 
+# Prefill key paths from the carrier root when the seed did not set them.
+detect_carrier_keys() {
+  local mp="$1"
+  [[ -n "$mp" && -d "$mp" ]] || return 0
+  if [[ -z "${USER_AUTHORIZED_KEYS:-}" && -r "$mp/authorized_keys" ]]; then
+    USER_AUTHORIZED_KEYS="$mp/authorized_keys"
+    ok "user authorized_keys found on carrier: $USER_AUTHORIZED_KEYS"
+  fi
+  if [[ -z "${DROPBEAR_AUTHORIZED_KEYS:-}" && -r "$mp/dropbear_authorized_keys" ]]; then
+    DROPBEAR_AUTHORIZED_KEYS="$mp/dropbear_authorized_keys"
+    ok "dropbear authorized_keys found on carrier: $DROPBEAR_AUTHORIZED_KEYS"
+  fi
+}
+
 use_carrier_mount() {
   local mp="$1"
   CARRIER_MOUNT="$mp"
   GOLDEN_STREAM="$mp/rpool.stream.zst"
   BOOT_PAYLOAD="$mp/boot.tar.zst"
   ok "golden image found on carrier at $mp"
+  detect_carrier_keys "$mp"
 }
 
 # Try one candidate partition (already mounted or mount read-only at /media/carrier).
@@ -332,6 +346,7 @@ prompt_carrier() {
   if [[ -r "$GOLDEN_STREAM" && -r "$BOOT_PAYLOAD" ]]; then
     CARRIER_MOUNT="$(dirname "$GOLDEN_STREAM")"
     ok "golden image present: $GOLDEN_STREAM and $BOOT_PAYLOAD"
+    detect_carrier_keys "$CARRIER_MOUNT"
     return 0
   fi
 
@@ -665,28 +680,6 @@ prompt_hostname() {
   done
 }
 
-prompt_serial_console() {
-  local live_serial="" tok
-  if [[ -r /proc/cmdline ]]; then
-    for tok in $(< /proc/cmdline); do
-      case "$tok" in
-        console=ttyS[0-3],*) live_serial="${tok#console=}"; break ;;
-      esac
-    done
-  fi
-  local def="${SERIAL_CONSOLE:-$live_serial}"
-  while true; do
-    prompt SERIAL_CONSOLE "Serial console (e.g. ttyS0,115200; blank = none)" "$def"
-    if [[ -z "$SERIAL_CONSOLE" ]]; then return 0; fi
-    if [[ "$SERIAL_CONSOLE" =~ ^ttyS([0-3])(,([0-9]+))?$ ]]; then
-      SERIAL_CONSOLE="ttyS${BASH_REMATCH[1]},${BASH_REMATCH[3]:-115200}"
-      return 0
-    fi
-    warn "serial console must look like ttyS0,115200 (or blank)"
-    def=""
-  done
-}
-
 prompt_network() {
   local def_addr="${ADDRESS:-dhcp}"
   while true; do
@@ -747,7 +740,7 @@ hash_password() {
 prompt_user() {
   local def_user="${USERNAME:-}"
   while true; do
-    prompt USERNAME "Login user with sudo (empty = root-only)" "$def_user"
+    prompt USERNAME "Login user with passwordless sudo (empty = root-only)" "$def_user"
     if [[ -z "$USERNAME" ]]; then
       USER_PASSWORD_HASH=""
       USER_AUTHORIZED_KEYS=""
@@ -794,7 +787,7 @@ prompt_dropbear() {
   prompt_key_file DROPBEAR_AUTHORIZED_KEYS \
     "Initramfs dropbear authorized_keys file" "${DROPBEAR_AUTHORIZED_KEYS:-}"
   if [[ -z "$DROPBEAR_AUTHORIZED_KEYS" ]]; then
-    warn "no dropbear key: LUKS unlock will only be possible from the console/serial port"
+    warn "no dropbear key: LUKS unlock will only be possible from the local console"
   fi
 }
 
@@ -891,7 +884,6 @@ write_outputs() {
     printf 'CIDR=%s\n' "$(shell_quote "$CIDR")"
     printf 'GATEWAY=%s\n' "$(shell_quote "$GATEWAY")"
     printf 'DNS=%s\n' "$(shell_quote "$DNS")"
-    printf 'SERIAL_CONSOLE=%s\n' "$(shell_quote "$SERIAL_CONSOLE")"
     printf 'USERNAME=%s\n' "$(shell_quote "$USERNAME")"
     printf 'USER_PASSWORD_HASH=%s\n' "$(shell_quote "$USER_PASSWORD_HASH")"
     printf 'USER_AUTHORIZED_KEYS=%s\n' "$(shell_quote "$USER_AUTHORIZED_KEYS")"
@@ -980,7 +972,6 @@ main() {
   derive_class_topology
   prompt_boot_mode
   prompt_encryption
-  prompt_serial_console
   prompt_network
   prompt_user
   prompt_dropbear

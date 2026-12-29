@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot a *stamped* disk image in QEMU/BIOS and drive the LUKS prompt over the serial console.
+# Boot a *stamped* disk image in QEMU/BIOS and drive the LUKS prompt on the VGA console.
 # No ISO: this is the stamped machine starting on its own, which is the one thing the whole
 # project is for.
 #
@@ -13,9 +13,7 @@
 # BIOS, not UEFI, on purpose: no OVMF, no NVRAM, no vars.fd, and — unlike UEFI in this VM —
 # SeaBIOS has never dropped into a firmware shell mid-test.
 #
-# The stamped seed MUST set SERIAL_CONSOLE (e.g. "ttyS0,115200"). Without it the kernel
-# never writes to ttyS0, the whole boot is invisible, and the LUKS prompt goes to a VGA
-# framebuffer nobody is looking at. See remaining.md.
+# Requires tesseract on the host to read the VGA framebuffer via QEMU monitor screendump.
 set -u
 
 SCRATCH=/mnt/scratch
@@ -25,15 +23,17 @@ shift $(( $# >= 2 ? 2 : $# ))
 # Extra images ($3...) attach as further virtio disks. $1/$2 keep their historical
 # meaning so existing single-disk callers are unaffected.
 EXTRA_IMGS=("$@")
-PORT=4555
 MPORT=4556
 DEADLINE=${DEADLINE:-360}   # seconds of guest time before we give up
 # Never boot the only copy: ZFS writes to the pool during import, and a half-finished boot
 # leaves the image in a state we may want to compare against.
 BOOTIMG="$SCRATCH/boot-test.img"
 LOG="$SCRATCH/boot.log"
+SCREEN="$SCRATCH/boot.ppm"
 
-rm -f "$LOG" "$SCRATCH/qemu-boot.err"
+command -v tesseract >/dev/null 2>&1 || { echo "tesseract is required to read the VGA console" >&2; exit 1; }
+
+rm -f "$LOG" "$SCREEN" "$SCRATCH/qemu-boot.err"
 echo "=== source image(s) ==="
 ls -lh "$IMG" ${EXTRA_IMGS[@]+"${EXTRA_IMGS[@]}"}
 
@@ -49,7 +49,7 @@ for e in ${EXTRA_IMGS[@]+"${EXTRA_IMGS[@]}"}; do
   i=$((i + 1))
 done
 
-echo "=== booting (BIOS, serial tcp:$PORT, monitor tcp:$MPORT) ==="
+echo "=== booting (BIOS, VGA console, monitor tcp:$MPORT) ==="
 EXTRA_QEMU=""
 i=1
 for e in ${BOOT_EXTRA[@]+"${BOOT_EXTRA[@]}"}; do
@@ -62,8 +62,8 @@ qemu-system-x86_64 -m 4096 -smp 2 -enable-kvm \
   -device virtio-blk-pci,drive=d0,serial=zfstarget \
   $EXTRA_QEMU \
   -boot order=c \
+  -vga std \
   -display none -monitor tcp:127.0.0.1:$MPORT,server,nowait \
-  -serial tcp:127.0.0.1:$PORT,server,nowait \
   </dev/null >"$SCRATCH/qemu-boot.err" 2>&1 &
 QPID=$!
 
@@ -79,39 +79,92 @@ wait_port() {
 
 if ! wait_port "$MPORT"; then echo "no monitor socket"; tail -5 "$SCRATCH/qemu-boot.err"; kill "$QPID" 2>/dev/null; exit 1; fi
 exec 4<>"/dev/tcp/127.0.0.1/$MPORT"
-if ! wait_port "$PORT"; then echo "no serial socket"; tail -5 "$SCRATCH/qemu-boot.err"; kill "$QPID" 2>/dev/null; exit 1; fi
-exec 3<>"/dev/tcp/127.0.0.1/$PORT"
 
-# Drain the serial console into a log we can grep.
-cat <&3 > "$LOG" &
-CATPID=$!
+screen_text() {
+  rm -f "$SCREEN"
+  printf 'screendump %s\n' "$SCREEN" >&4
+  sleep 0.4
+  if [[ -s "$SCREEN" ]]; then
+    tesseract "$SCREEN" stdout --psm 6 2>/dev/null || true
+  fi
+}
 
-# Answer the LUKS prompt. Poll the captured log instead of sleeping a fixed amount: the prompt
+key_for() {
+  case "$1" in
+    [a-z]) printf '%s' "$1" ;;
+    [A-Z]) printf 'shift-%s' "${1,,}" ;;
+    [0-9]) printf '%s' "$1" ;;
+    ' ') printf 'spc' ;;
+    '-') printf 'minus' ;;
+    '_') printf 'shift-minus' ;;
+    '/') printf 'slash' ;;
+    '.') printf 'dot' ;;
+    ';') printf 'semicolon' ;;
+    ':') printf 'shift-semicolon' ;;
+    '|') printf 'shift-backslash' ;;
+    "'") printf 'apostrophe' ;;
+    '"') printf 'shift-apostrophe' ;;
+    '=') printf 'equal' ;;
+    ',') printf 'comma' ;;
+    '$') printf 'shift-4' ;;
+    '(') printf 'shift-9' ;;
+    ')') printf 'shift-0' ;;
+    '*') printf 'shift-8' ;;
+    '?') printf 'shift-slash' ;;
+    '>') printf 'shift-dot' ;;
+    '<') printf 'shift-comma' ;;
+    '[') printf 'bracket_left' ;;
+    ']') printf 'bracket_right' ;;
+    *) return 1 ;;
+  esac
+}
+
+send_text() {
+  local text="$1" i ch key
+  for (( i = 0; i < ${#text}; i++ )); do
+    ch="${text:i:1}"
+    if [[ "$ch" == $'\n' ]]; then
+      printf 'sendkey ret\n' >&4
+    else
+      key="$(key_for "$ch")" || { echo "no keymap for character: $ch" >&2; return 1; }
+      printf 'sendkey %s\n' "$key" >&4
+    fi
+    sleep 0.05
+  done
+}
+
+# Answer the LUKS prompt. Poll the VGA console instead of sleeping a fixed amount: the prompt
 # appears at a different moment on every machine, and typing the passphrase into GRUB's menu
 # rather than the initramfs prompt is the classic way to get an inexplicable hang.
 sent=0
 unlocked=0
 up=0
+last=""
 for (( t = 0; t < DEADLINE; t++ )); do
-  n=$(grep -ac "unlock disk" "$LOG" 2>/dev/null || true); n=${n:-0}
+  text="$(screen_text)"
+  if [[ -n "$text" && "$text" != "$last" ]]; then
+    printf '--- t=%ss ---\n%s\n' "$t" "$text" >> "$LOG"
+    last="$text"
+  fi
+  n=$(grep -aoc "unlock disk" <<<"$text" 2>/dev/null || true); n=${n:-0}
   if (( n > sent )); then
     sent=$n
-    printf '%s\n' "$PASS" >&3
+    send_text "$PASS"$'\n'
     echo "  [t=${t}s] answered LUKS prompt #$sent"
   fi
-  if (( ! unlocked )) && grep -qaE "set up successfully|Command successful" "$LOG" 2>/dev/null; then
+  if (( ! unlocked )) && grep -qaE "set up successfully|Command successful" <<<"$text" 2>/dev/null; then
     unlocked=1; echo "  [t=${t}s] container unlocked"
   fi
-  if grep -qa "Kernel panic\|Attempted to kill init" "$LOG" 2>/dev/null; then
+  if grep -qa "Kernel panic\|Attempted to kill init" <<<"$text" 2>/dev/null; then
     echo "  [t=${t}s] PANIC"; up=-1; break
   fi
   # An initramfs shell means the disks were unlocked but root could not be mounted — a real
   # failure, and worth reporting in seconds rather than after the whole deadline.
-  if grep -qa "(initramfs)" "$LOG" 2>/dev/null; then
+  if grep -qa "(initramfs)" <<<"$text" 2>/dev/null; then
     echo "  [t=${t}s] dropped to an (initramfs) shell — root could not be mounted"
     up=-1; break
   fi
-  if grep -qa "login:" "$LOG" 2>/dev/null; then
+  if grep -qa "login:" <<<"$text" 2>/dev/null; then
     up=1; echo "  [t=${t}s] login prompt reached"; break
   fi
   sleep 1
@@ -123,14 +176,14 @@ done
 # POST_CMDS defaults to a degraded-state dump.
 if (( up == 1 )) && [[ -n "${LOGIN_USER:-}" ]]; then
   echo "  logging in as $LOGIN_USER"
-  printf '%s\n' "$LOGIN_USER" >&3
+  send_text "$LOGIN_USER"$'\n'
   for (( t = 0; t < 30; t++ )); do
-    grep -qa "Password:" "$LOG" 2>/dev/null && break
+    grep -qa "Password:" <<<"$(screen_text)" 2>/dev/null && break
     sleep 1
   done
-  printf '%s\n' "${LOGIN_PASS:-}" >&3
+  send_text "${LOGIN_PASS:-}"$'\n'
   sleep 6
-  printf '%s\n' "${POST_CMDS:-mdadm --detail /dev/md0 | head -12; zpool status -x; zpool list; swapon --show; systemctl --failed --no-legend | head -5; echo POST_DONE}" >&3
+  send_text "${POST_CMDS:-mdadm --detail /dev/md0 | head -12; zpool status -x; zpool list; swapon --show; systemctl --failed --no-legend | head -5; echo POST_DONE}"$'\n'
   sleep 20
   echo "  post-boot commands sent"
 fi
@@ -140,7 +193,6 @@ sleep 8
 printf 'quit\n' >&4
 for _ in $(seq 1 20); do kill -0 "$QPID" 2>/dev/null || break; sleep 1; done
 kill "$QPID" 2>/dev/null
-kill "$CATPID" 2>/dev/null
 wait "$QPID" 2>/dev/null
 
 echo
@@ -148,8 +200,8 @@ echo "=== result: up=$up unlocked=$unlocked prompts=$sent ==="
 echo "=== boot markers ==="
 grep -aoE "GRUB version [0-9.]+|Loading Linux|Please unlock disk [A-Za-z0-9]+|Command successful|Importing pool|zfs-mount|Welcome to Debian|Debian GNU/Linux 13|login:|Kernel panic|Attempted to kill init" \
   "$LOG" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | sort | uniq -c | sort -rn | head -20
-echo "=== last lines ==="
-tr -d '\000' < "$LOG" | sed 's/\x1b\[[0-9;]*m//g' | tail -30
+echo "=== last screen ==="
+tail -30 "$LOG" 2>/dev/null
 
 if (( up == 1 )); then
   echo

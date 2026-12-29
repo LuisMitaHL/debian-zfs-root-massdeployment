@@ -53,8 +53,8 @@ network, login user/keys, dropbear unlock key), never a fork of the image.
 | [`build/golden-customize.sh`](build/golden-customize.sh) | mmdebstrap hook: backports ZFS, Zabbly Incus repo + preinstalled incus, rpi kernel on arm64, no-hibernation, sealing unit |
 | [`build/build-live.sh`](build/build-live.sh) | builds the x86_64 live installer medium (USB ISO, with sshd + per-boot root password; puts `zfs-install.sh` + `install.seed` in `/home/user`; excludes `rpi` profiles) |
 | [`tests/smoke-stamp.sh`](tests/smoke-stamp.sh) | end-to-end test of the whole pipeline inside a throwaway VM |
-| [`tests/installer-qemu.sh`](tests/installer-qemu.sh) | drives the real installer ISO in QEMU over serial and stamps a disk |
-| [`tests/boot-stamped.sh`](tests/boot-stamped.sh) | boots a stamped image in QEMU and answers the LUKS prompt over serial |
+| [`tests/installer-qemu.sh`](tests/installer-qemu.sh) | drives the real installer ISO in QEMU over SSH and stamps a disk |
+| [`tests/boot-stamped.sh`](tests/boot-stamped.sh) | boots a stamped image in QEMU and answers the LUKS prompt on the VGA console |
 | [`tests/inspect-stamped.sh`](tests/inspect-stamped.sh) | assembles a stamped image (LUKS → pool) and dumps its boot-critical config |
 | [`tests/test-rpi-plan.sh`](tests/test-rpi-plan.sh) | unit test for the rpi MBR partition planner (sector math, layouts, alignment) |
 | [`remaining.md`](remaining.md) | handover: what is proven, what is not, and the hard-won gotchas |
@@ -128,6 +128,9 @@ sudo dd if=out/debian-zfs-installer.iso of=/dev/sdX bs=4M status=progress oflag=
 # then create a second partition on /dev/sdX labelled CARRIER and copy:
 #   out/rpool.stream.zst  -> /media/carrier/rpool.stream.zst
 #   out/boot.tar.zst      -> /media/carrier/boot.tar.zst
+# optional, auto-detected if present:
+#   authorized_keys            -> user ~/.ssh/authorized_keys
+#   dropbear_authorized_keys   -> initramfs dropbear authorized_keys
 ```
 
 Profiles default to exactly those paths.
@@ -217,8 +220,8 @@ hardware.
 | Test | What it does | Roughly |
 |---|---|---|
 | [`tests/smoke-stamp.sh`](tests/smoke-stamp.sh) | stamps loop-backed "disks" with the real script | ~15 min (DKMS dominates; `SKIP_GOLDEN=1` to skip) |
-| [`tests/installer-qemu.sh`](tests/installer-qemu.sh) | boots the real ISO in QEMU/BIOS, logs in over serial, stamps one 16 G disk | ~15 min |
-| [`tests/boot-stamped.sh`](tests/boot-stamped.sh) | boots the stamped image in QEMU/BIOS and types the LUKS passphrase over serial | ~1 min |
+| [`tests/installer-qemu.sh`](tests/installer-qemu.sh) | boots the real ISO in QEMU/BIOS, logs in over SSH, stamps one 16 G disk | ~15 min |
+| [`tests/boot-stamped.sh`](tests/boot-stamped.sh) | boots the stamped image in QEMU/BIOS and types the LUKS passphrase on the VGA console | ~1 min |
 | [`tests/inspect-stamped.sh`](tests/inspect-stamped.sh) | assembles a stamped image offline and dumps its boot-critical config | ~30 s |
 
 ```sh
@@ -277,11 +280,11 @@ Everything below was executed in the test VM; the artifacts are the QEMU console
 | Proven | Evidence |
 |---|---|
 | The ISO **builds** — 998 MiB bootable hybrid, ~16 min with a warm cache | `out/build-live.log` |
-| The ISO **boots UEFI and BIOS** | serial captures of both |
+| The ISO **boots UEFI and BIOS** | QEMU boot logs of both |
 | The **package cache persists** — 890 MB in `out/lb-cache/` | see [Caching downloads](#caching-downloads) |
 | The **installer runs end to end in QEMU/BIOS** and stamps one disk | `installed 'mini-single' onto 1 disk(s)` |
-| **The stamped machine boots**: GRUB menu → kernel → `Please unlock disk zfs0` → `cryptsetup: zfs0: set up successfully` → `Debian GNU/Linux 13 mini01 ttyS0` → `login:`, in **27 s** | `tests/boot-stamped.sh` |
-| **The booted machine's own journal confirms the plumbing**: `root=ZFS=rpool/ROOT/debian … nohibernate zswap.enabled=1 console=tty0 console=ttyS0,115200`; `zswap: loaded using pool lzo/zsmalloc`; `systemd-makefs: /dev/mapper/swap successfully formatted as swap`; `Activated swap dev-mapper-swap.swap`; **0** dependency failures or timeouts | `journalctl -D <root>/var/log/journal -b` |
+| **The stamped machine boots**: GRUB menu → kernel → `Please unlock disk zfs0` → `cryptsetup: zfs0: set up successfully` → `Debian GNU/Linux 13 mini01` → `login:`, in **27 s** | `tests/boot-stamped.sh` |
+| **The booted machine's own journal confirms the plumbing**: `root=ZFS=rpool/ROOT/debian … nohibernate zswap.enabled=1`; `zswap: loaded using pool lzo/zsmalloc`; `systemd-makefs: /dev/mapper/swap successfully formatted as swap`; `Activated swap dev-mapper-swap.swap`; **0** dependency failures or timeouts | `journalctl -D <root>/var/log/journal -b` |
 | `crypttab` is keyed by **LUKS UUID**, so the boot does not depend on device names | locked container opened by UUID at boot |
 | The **ISO carries `/README.txt`** at its root (and `/root/README.txt` in the live session), byte-identical to `build/iso-readme.txt` | `isoinfo -x '/README.TXT;1'` |
 | **OpenZFS 2.4.4 compiles via DKMS** against the stock 6.12 kernel | `find … -name 'zfs.ko*'` |
@@ -380,8 +383,207 @@ local cache cannot.
 | Server class end to end | Only the mini profile has been stamped and booted. mdadm RAID1 `/boot`, raidz topologies, and the zram path are exercised only by the loop-disk smoke test. |
 | `smoke-stamp.sh` status | It was 14/14 **before** `stage_finish` and the crypttab-UUID change landed, and has not been green since — the VM rebooted mid-run twice. Its assertions have been updated for the new `stage_verify` stage and the root-dataset layout, plus new ones for `grub.cfg`, `systemd-cryptsetup` and zram, but it has not been re-run to green. See `remaining.md` §5.1 and §5.2. |
 | Cache speedup | The 890 MB cache is populated; the second-build speedup has not been measured. |
-| TPM2 fleet breadth | The no-PCR binding is confirmed; multi-container/single-disk boot, passphrase/dropbear fallback, and kernel updates are not yet recorded across the fleet. See [`research/tpm-unlock.md`](research/tpm-unlock.md). |
-| Secure Boot | Off. DKMS already auto-signs `zfs.ko` with `/var/lib/dkms/mok.{key,pub}`; the remaining work is MOK **enrollment**. |
+| TPM2 fleet breadth | The no-PCR binding is confirmed; multi-container/single-disk boot, passphrase/dropbear fallback, and kernel updates are not yet recorded across the fleet. See [TPM2 unlock](#tpm2-unlock) and [`research/tpm-unlock.md`](research/tpm-unlock.md). |
+| Secure Boot | Off and not yet validated end to end. DKMS already auto-signs `zfs.ko` with `/var/lib/dkms/mok.{key,pub}`; the remaining work is per-machine MOK enrollment and testing. See [Secure Boot](#secure-boot). |
+
+## Secure Boot
+
+Secure Boot is **off** by default. The design keeps the path additive, but it is not a
+tested feature yet.
+
+**What is already in place**
+
+- GRUB is the only bootloader on UEFI; `/boot` is ext4, so GRUB never reads ZFS. The only
+  out-of-tree binary on the boot path is `zfs.ko` (plus `spl.ko`).
+- The golden image ships Debian's `shim-signed` and `grub-efi-amd64-signed`
+  (`build/golden-packages.list`).
+- Trixie's `dkms` auto-signs `zfs.ko`/`spl.ko` with a self-signed MOK key pair at
+  `/var/lib/dkms/mok.{key,pub}`. This was observed during the VM smoke test, so signing
+  itself is not the missing piece.
+
+**What is not done yet**
+
+- The live installer ISO is built with `--uefi-secure-boot disable` (`build/build-live.sh`).
+  Boot the live medium with Secure Boot **off** (or in BIOS/CSM mode); enable Secure Boot
+  only on the stamped target.
+- No automation imports the MOK key. Enrollment is interactive, per machine, at the firmware
+  MOK Manager.
+- A stamped image has not been booted with Secure Boot enabled; only BIOS boot has been
+  exercised so far.
+- The DKMS MOK key pair is currently cloned from the golden image: `seal-identity.sh` does
+  **not** regenerate it. Before relying on Secure Boot across a fleet, give each machine its
+  own MOK key (or deliberately use a fleet key) and re-sign the ZFS modules before
+  enrollment.
+- TPM2 unlock still uses a no-PCR Clevis binding. After Secure Boot is enabled and stable,
+  rebind with PCR 7; see [`research/tpm-unlock.md`](research/tpm-unlock.md).
+
+**Expected manual enablement (per machine, untested)**
+
+1. Boot the stamped machine in UEFI mode with Secure Boot **off**. Confirm the DKMS key and
+   module signature are present:
+
+   ```sh
+   ls -l /var/lib/dkms/mok.pub
+   modinfo zfs | grep -E '^(signer|sig_key|sig_hashalgo)'
+   ```
+
+2. Import the MOK key and set a one-time enrollment password:
+
+   ```sh
+   sudo mokutil --import /var/lib/dkms/mok.pub
+   sudo reboot
+   ```
+
+3. At the reboot, enter the firmware **MOK Manager** (usually `Perform MOK management` →
+   `Enroll MOK` → `View key` → `Continue` → enter the one-time password → `Reboot`).
+4. Enable Secure Boot in the firmware setup, boot the machine, and verify:
+
+   ```sh
+   mokutil --sb-state
+   modinfo zfs | grep -E '^(signer|sig_key|sig_hashalgo)'
+   ```
+
+   `mokutil --sb-state` should report Secure Boot enabled, and `zfs` should load from the
+   signed module. If the module fails to load, ZFS root will not import — keep Secure Boot
+   disableable in firmware and a recovery medium available.
+5. Firmware that does not trust the Microsoft UEFI CA/shim must enroll Debian's key (or your
+   own custom keys) in firmware instead of relying only on MOK.
+
+## TPM2 unlock
+
+TPM2 auto-unlock uses **Clevis with no PCR policy** (`tpm2 '{}'`) on the LUKS2 pool
+containers. It is confirmed working on Debian 13 with the stock `initramfs-tools` stack, but
+binding is **per machine** and is not automated by `zfs-stamp.sh`.
+
+**How it works**
+
+- `clevis luks bind` adds one LUKS2 keyslot and one Clevis token per pool container. It does
+  not re-encrypt anything: the LUKS master key, cipher, and existing passphrase keyslot stay
+  untouched.
+- There are no boot-chain changes. Clevis uses the `initramfs` option already present on the
+  pool's `crypttab` entries and its own `clevis-initramfs` hook.
+- The passphrase prompt and dropbear on port 2222 remain valid fallbacks.
+- The golden image already ships `clevis`, `clevis-luks`, `clevis-tpm2`, and
+  `clevis-initramfs` (`build/golden-packages.list`).
+- Use Clevis, **not** `systemd-cryptenroll`: trixie's `cryptsetup-initramfs` ignores
+  `tpm2-device=` in `crypttab` ([Debian #1137437](https://bugs.debian.org/1137437)), so
+  enrollment succeeds but boot still prompts.
+
+**Why no PCR**
+
+`tpm2 '{}'` seals the key to the TPM with no PCR policy. This is deliberate:
+
+- Secure Boot is off, so PCR 7 would not stop another OS from booting and would mainly add a
+  failure mode when firmware policy changes.
+- No-PCR is unaffected by firmware updates that change PCR values.
+- The threat model is **disk theft**, not whole-machine evil-maid attacks. A thief with the
+  machine and its TPM can boot it and unlock.
+- After Secure Boot + MOK is enabled and stable, rebind with PCR 7; see
+  [`research/tpm-unlock.md`](research/tpm-unlock.md).
+
+Raspberry Pi/arm64 has no TPM2 path; do not enroll Pi machines.
+
+**Preflight**
+
+Run before touching LUKS:
+
+```sh
+# TPM2 present and usable?
+cat /sys/class/tpm/tpm0/tpm_version_major    # expect 2
+ls -l /dev/tpmrm0
+
+# Fails if TPM owner auth is set:
+tpm2_createprimary -C o -c /tmp/clevis-preflight.ctx
+tpm2_flushcontext -t
+rm -f /tmp/clevis-preflight.ctx
+
+# Test the existing passphrase and dropbear unlock paths first.
+# Back up every LUKS header before enrolling:
+cryptsetup luksHeaderBackup /dev/disk/by-uuid/<uuid> \
+  --header-backup-file /root/luks-header-<host>-<disk>.img
+chmod 600 /root/luks-header-<host>-<disk>.img
+```
+
+If the TPM is absent, TPM 1.2, or owner auth is set, skip the machine.
+
+**Enroll**
+
+Bind every pool LUKS container. This prompts once per container for an existing LUKS
+passphrase:
+
+```sh
+mapfile -t devs < <(
+  awk '$2 ~ /^UUID=/ { sub(/^UUID=/, "", $2); print "/dev/disk/by-uuid/" $2 }' /etc/crypttab
+)
+
+for dev in "${devs[@]}"; do
+  [ -b "$dev" ] || { echo "skip missing $dev"; continue; }
+  echo "== $dev"
+  sudo clevis luks bind -d "$dev" tpm2 '{}'
+done
+```
+
+A multi-disk server needs a binding on **every** pool container, because each disk must be
+able to boot alone. For a root-only keyfile instead of an interactive passphrase, use
+`clevis luks bind -d "$dev" -k /root/luks.key tpm2 '{}'`; keep the keyfile mode `0600`, never
+on the carrier, and remove it after enrollment.
+
+**Verify before rebooting**
+
+```sh
+for dev in "${devs[@]}"; do
+  [ -b "$dev" ] || continue
+  echo "== $dev"
+  clevis luks list -d "$dev"
+  cryptsetup luksDump "$dev" | sed -n '/^Tokens:/,/^Digests:/p'
+done
+
+lsinitramfs /boot/initrd.img-$(uname -r) \
+  | grep -E 'clevis|tpm2_(unseal|load|createprimary|flushcontext)|tpm_(crb|tis)|libtss2-tcti-device'
+```
+
+Every Clevis token must have a linked `Keyslot`: a token without one is the
+[Debian #1109055](https://bugs.debian.org/1109055) lockout condition. The full token-export →
+`clevis decrypt` → `cryptsetup luksOpen --test-passphrase` check is in
+[`research/tpm-unlock.md`](research/tpm-unlock.md). Do not reboot until every token test exits
+0 and the initramfs contains the Clevis and TPM pieces.
+
+**Boot behaviour and fallback**
+
+Expect GRUB → kernel with **no passphrase prompt**. The Clevis loop may briefly show the
+normal prompt on the local console before clearing it. If it does not clear:
+
+1. Type the LUKS passphrase — the passphrase keyslot is still valid.
+2. Or SSH to port 2222 and run `cryptroot-unlock`.
+3. Do not reboot repeatedly; capture the console output first.
+
+**Rollback**
+
+```sh
+dev=/dev/disk/by-uuid/<uuid>
+slot=$(clevis luks list -d "$dev" | awk -F: '/tpm2/{gsub(/ /,"",$1); print $1; exit}')
+sudo clevis luks unbind -d "$dev" -s "$slot" -f
+```
+
+The passphrase keyslot is unaffected. If unbind is interrupted, an unbound token may remain:
+remove it with `cryptsetup token remove --token-id <id> "$dev"`. Purging the Clevis packages
+is optional; if done, regenerate the initramfs with `update-initramfs -u -k all`.
+
+**Operations**
+
+- **Kernel/initramfs update:** `apt` regenerates the initramfs with the hook; re-check
+  `lsinitramfs` after the first update on a new kernel series.
+- **Firmware update:** no action with no PCR. If the TPM was cleared or the motherboard
+  replaced, boot with the passphrase and rebind with `clevis luks regen -d DEV -s SLOT` or
+  unbind/rebind.
+- **Disk replacement:** bind the new container after stamping; each disk needs its own
+  binding.
+- **Passphrase rotation:** `cryptsetup luksChangeKey` on the passphrase slot; the TPM
+  binding is unaffected.
+
+Not yet verified fleet-wide: multi-container/single-disk boot, passphrase/dropbear fallback,
+kernel updates, and unbind/unbound-token recovery. Full runbook, sources, and known bugs:
+[`research/tpm-unlock.md`](research/tpm-unlock.md).
 
 ## Decisions worth remembering
 
@@ -394,11 +596,9 @@ local cache cannot.
 - **No `altroot` (`-R`).** It is a *persistent* pool property, not a per-import one, so it
   survives reboots and has to be cleared before the target can boot. Mountpoints are set
   explicitly instead.
-- **The kernel command line is not optional plumbing.** `nohibernate`, the serial console and
-  the zswap parameters all reach the kernel through `/etc/default/grub.d/99-zfs-stamp.cfg`,
-  which only takes effect because `update-grub` runs afterwards.
-- **`SERIAL_CONSOLE` (seed) for headless machines.** It is the only way to see the LUKS prompt and the
-  boot log without a monitor — and the only way to test a boot automatically.
+- **The kernel command line is not optional plumbing.** `nohibernate` and the zswap parameters
+  all reach the kernel through `/etc/default/grub.d/99-zfs-stamp.cfg`, which only takes effect
+  because `update-grub` runs afterwards.
 - **Hibernation is disabled four ways**: `nohibernate`, `sleep.conf.d`, masked units, and the
   absence of any resumable swap image.
 - **dropbear unlock is interactive; Clevis-TPM2 is the fix.** Every unattended reboot otherwise

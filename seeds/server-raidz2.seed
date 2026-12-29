@@ -7,9 +7,6 @@ CIDR="24"
 GATEWAY="192.0.2.1"
 DNS="192.0.2.53"
 
-# Headless server: put GRUB, the kernel log and the LUKS prompt on the serial port.
-SERIAL_CONSOLE="ttyS0,115200"
-
 # Optional login user with sudo (empty = root-only). Needs sudo in the golden image.
 USERNAME=""
 USER_PASSWORD_HASH=""
@@ -17,6 +14,7 @@ USER_AUTHORIZED_KEYS=""
 USER_SHELL="/bin/bash"
 
 # Remote unlock (dropbear in the initramfs): public key file the initramfs accepts.
+# Without this, LUKS unlock is local console only.
 DROPBEAR_AUTHORIZED_KEYS=""
 
 # Unattended provisioning only: passphrase file for non-interactive luksFormat/open.

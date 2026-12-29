@@ -70,7 +70,7 @@ QUICK START
 
    Edit `~/install.seed` with your defaults (or copy a seed from the carrier),
    then run `/home/user/zfs-install.sh`. It reads the seed as placeholder data
-   and interactively asks for hostname, serial console, network configuration,
+   and interactively asks for hostname, network configuration,
    login user/keys, dropbear unlock key, target disks (marked from
    /dev/disk/by-id; it derives single/RAID immediately), BIOS/UEFI mode, and
    encryption choices. It detects AES CPU support and suggests AES-XTS or
@@ -103,8 +103,7 @@ QUICK START
 
 5. Reboot the machine and remove this medium.
 
-   The target asks for the LUKS passphrase -- on a monitor, or on the serial
-   console if the seed sets SERIAL_CONSOLE. If the seed sets
+   The target asks for the LUKS passphrase on the local monitor/console. If the seed sets
    DROPBEAR_AUTHORIZED_KEYS you can instead SSH into the initramfs (port 2222)
    and run `cryptroot-unlock`:
 
@@ -136,10 +135,9 @@ SAFETY
 
 IF SOMETHING GOES WRONG
 ------------------------------------------------------------------------
-Boot logs and the LUKS prompt go to the serial console when the seed sets
-SERIAL_CONSOLE (e.g. "ttyS0,115200"). On a machine with no serial port, or if
-you never see the prompt, check that the profile has it set and that
-/boot/grub/grub.cfg inside the stamped root carries console=ttyS0.
+Boot logs and the LUKS prompt go to the local monitor/console. If you never see the prompt,
+check that the target has a working display and keyboard (or configure
+DROPBEAR_AUTHORIZED_KEYS in the seed for remote initramfs unlock).
 
 Note that a stock Debian trixie ISO can NEVER import these pools. They are
 created by OpenZFS 2.4 and cannot be read by trixie's 2.3. You need this

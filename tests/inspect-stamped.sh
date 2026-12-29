@@ -105,7 +105,7 @@ say "=== CRYPTSETUP conf-hook ==="
 cat "$MNT/etc/cryptsetup-initramfs/conf-hook" 2>/dev/null || echo "(missing)"
 
 say "=== /etc/default/grub (cmdline) ==="
-grep -E "CMDLINE|TERMINAL|SERIAL" "$MNT/etc/default/grub" 2>/dev/null || echo "(missing)"
+grep -E "CMDLINE" "$MNT/etc/default/grub" 2>/dev/null || echo "(missing)"
 
 say "=== root dataset properties ==="
 zfs get -H -o property,value mountpoint,canmount "$POOL/ROOT/debian"
