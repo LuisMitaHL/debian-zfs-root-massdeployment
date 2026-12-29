@@ -523,8 +523,8 @@ These were decided deliberately in interview; the reasoning is in `DESIGN.md`:
   from the same source as the target. Invariant: *installer OpenZFS must never exceed the
   target's.* A stock trixie ISO cannot rescue these pools.
 - **No `altroot` (`-R`).** It is a *persistent* pool property, not per-import.
-- **LUKS2 under ZFS**, one container per disk. `dropbear-initramfs` remains the fallback;
-  a no-PCR Clevis TPM2 binding (`tpm2 '{}'`) is confirmed working. See
+- **LUKS2 under ZFS**, one container per disk. `dropbear-initramfs` remains the fallback.
+  Clevis TPM2 unlock is enrolled only after Secure Boot is enabled, using PCR 7. See
   [`research/tpm-unlock.md`](research/tpm-unlock.md).
 - **Hibernation disabled unconditionally** (nohibernate + sleep.conf.d + masked units + no
   resumable swap image).

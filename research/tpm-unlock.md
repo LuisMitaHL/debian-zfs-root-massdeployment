@@ -1,9 +1,10 @@
-# TPM2 boot unlock with Clevis (no PCR)
+# TPM2 boot unlock with Clevis (Secure Boot + PCR 7)
 
-**Status: CONFIRMED WORKING (2026-11-03).** A LUKS2 container bound with
-`clevis luks bind -d DEV tpm2 '{}'` unlocks at boot without a passphrase prompt on the
-Debian 13 / stock `initramfs-tools` stack. The binding uses **no PCR policy** — the
-`{}` configuration is deliberate, not a placeholder.
+**Policy: enroll TPM2 only when Secure Boot is enabled.** The binding uses PCR 7:
+`clevis luks bind -d DEV tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'`. It unlocks at boot
+without a passphrase prompt on the Debian 13 / stock `initramfs-tools` stack. An earlier
+no-PCR binding (`tpm2 '{}'`) was confirmed working on 2026-11-03, but it is superseded and
+must not be used for new enrollment.
 
 This document is the operator procedure. Nothing here is implemented in `zfs-stamp.sh`;
 TPM binding is per machine, because the key is sealed to that machine's TPM.
@@ -24,25 +25,26 @@ Do **not** use `systemd-cryptenroll` with the stock initramfs. Trixie's
 ([Debian #1137437](https://bugs.debian.org/1137437)): enrollment succeeds, but boot still
 prompts. Clevis's own initramfs hook is the working path on trixie.
 
-## Why no PCR
+## Prerequisite: Secure Boot + PCR 7
 
-`tpm2 '{}'` seals the key to the TPM with no PCR policy. It is the most reliable option:
+Secure Boot must be enabled and verified **before** enrolling TPM2:
 
-- Secure Boot is currently **off**. PCR 7 measures the Secure Boot policy/state, not the
-  OS being booted. With Secure Boot off, PCR 7 does not stop another OS on the same machine
-  from booting; it mainly adds a failure mode when firmware policy changes.
-- No-PCR is unaffected by firmware updates that change PCR values.
-- The threat model is **disk theft**, not a whole-machine evil-maid attacker. A thief with
-  the machine and its TPM can boot it and unlock. If evil-maid resistance is required, enable
-  Secure Boot + MOK first, then rebind with PCR 7.
+- `mokutil --sb-state` reports `SecureBoot enabled`.
+- The signed `zfs` module loads (`modinfo zfs | grep -E '^(signer|sig_key|sig_hashalgo)'`).
+- The existing passphrase and dropbear unlock paths have been tested.
 
-Future PCR 7 binding, after Secure Boot is on and stable:
+PCR 7 measures the Secure Boot policy/state. Binding with no PCR (`tpm2 '{}'`) is not used
+by policy: it was confirmed working on 2026-11-03, but an enrolled machine is expected to
+have Secure Boot enabled. Binding after Secure Boot is enabled uses:
 
 ```sh
 clevis luks bind -d DEV tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'
 ```
 
-PCR 7 changes when the Secure Boot policy changes; repair with `clevis luks regen` (below).
+PCR 7 changes when the Secure Boot policy/state changes; repair with `clevis luks regen`
+(below) or unbind/rebind. The threat model is whole-machine theft: Secure Boot + PCR 7
+binds unlock to the Secure Boot state, not to the full booted OS. Keep the passphrase
+keyslot and dropbear recovery path.
 
 ## What changes
 
@@ -66,6 +68,10 @@ header first and compare `cryptsetup luksDump` keyslots before and after binding
 Run before touching LUKS:
 
 ```sh
+# Secure Boot must already be enabled and the signed ZFS module must load:
+mokutil --sb-state                              # expect "SecureBoot enabled"
+modinfo zfs | grep -E '^(signer|sig_key|sig_hashalgo)'
+
 # TPM2 present and usable?
 cat /sys/class/tpm/tpm0/tpm_version_major        # expect 2
 ls -l /dev/tpmrm0
@@ -86,7 +92,8 @@ cryptsetup luksHeaderBackup /dev/disk/by-uuid/<uuid> \
 chmod 600 /root/luks-header-<host>-<disk>.img
 ```
 
-If the TPM is absent, TPM 1.2, or owner auth is set, skip the machine rather than forcing it.
+Do not proceed if Secure Boot is disabled. If the TPM is absent, TPM 1.2, or owner auth is
+set, skip the machine rather than forcing it.
 
 ## Enroll
 
@@ -106,14 +113,14 @@ mapfile -t devs < <(
 for dev in "${devs[@]}"; do
   [ -b "$dev" ] || { echo "skip missing $dev"; continue; }
   echo "== $dev"
-  clevis luks bind -d "$dev" tpm2 '{}'
+  clevis luks bind -d "$dev" tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'
 done
 ```
 
 For a root-only keyfile instead of an interactive passphrase:
 
 ```sh
-clevis luks bind -d "$dev" -k /root/luks.key tpm2 '{}'
+clevis luks bind -d "$dev" -k /root/luks.key tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'
 ```
 
 Keep the keyfile `chmod 600`, never on the carrier, and remove it after enrollment.
@@ -207,10 +214,10 @@ update-initramfs -u -k all
 
 - **Kernel/initramfs update:** no action; `apt` regenerates the initramfs with the hook.
   Re-check `lsinitramfs` after the first update on a new kernel series.
-- **Firmware update / Secure Boot change:** with no PCR, the binding is unaffected. If the
-  TPM was cleared or the motherboard replaced, boot with the passphrase and rebind:
+- **Firmware update / Secure Boot change:** PCR 7 changes with the Secure Boot policy/state.
+  After a firmware update or Secure Boot change, boot with the passphrase and repair:
   `clevis luks regen -d DEV -s SLOT` (prompts for an existing LUKS password), or unbind and
-  bind again.
+  bind again. A cleared TPM or replaced motherboard also requires rebinding.
 - **Disk replacement:** bind the new container after stamping. Each disk needs its own
   binding.
 - **Passphrase rotation:** `cryptsetup luksChangeKey` on the passphrase slot; the TPM
@@ -231,8 +238,9 @@ update-initramfs -u -k all
   should handle every `crypttab` entry carrying the `initramfs` option. The docs only
   promise the root volume, so confirm all containers on a multi-disk machine before fleet
   rollout.
-- **Whole-machine theft:** no-PCR TPM does not prevent it. Pair with Secure Boot + MOK and
-  PCR 7 if that is in scope.
+- **Whole-machine theft:** Secure Boot + PCR 7 binds unlock to the Secure Boot state, not the
+  full booted OS. The no-PCR binding is superseded; keep the passphrase and dropbear
+  fallbacks.
 - **Pi/arm64:** exclude. The Pi path has `CRYPT` default `no` and typically no TPM2; keep
   Clevis out of `build/golden-packages.arm64.list`.
 
@@ -240,14 +248,15 @@ update-initramfs -u -k all
 
 | Check | Status |
 |---|---|
-| No-PCR bind + boot unlock | **Confirmed working (2026-11-03)** |
+| No-PCR bind + boot unlock (historical) | **Confirmed working (2026-11-03); superseded** |
+| Secure Boot + MOK enabled before TPM2 | **Required prerequisite; verify on target** |
+| PCR 7 bind + boot unlock with Secure Boot | Verify on target |
 | Multi-container / all pool disks | Verify on the target server class |
 | Single-disk boot | Verify |
 | Passphrase fallback | Verify |
 | Dropbear fallback | Verify |
 | Kernel/initramfs update | Verify |
 | Unbind + unbound-token recovery | Verify |
-| PCR 7 + Secure Boot | Not used yet |
 
 ## Sources
 

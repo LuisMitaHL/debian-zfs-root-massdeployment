@@ -291,9 +291,12 @@ Everything below was executed in the test VM; the artifacts are the QEMU console
 | The initramfs contains **cryptsetup + dropbear** (6 / 7 entries) and a per-machine dropbear host key | `lsinitramfs` |
 | `/dev/disk/by-id` behaves; partitions are addressed as `<by-id>-part<N>` | installer log |
 
-**TPM2 unlock is confirmed working with the no-PCR Clevis binding** (`clevis luks bind … tpm2 '{}'`).
-The binding is per machine, not an image change. The full procedure, verification, and rollback are
-in [`research/tpm-unlock.md`](research/tpm-unlock.md). Multi-container/single-disk boot and the
+**TPM2 unlock is confirmed working with Clevis on Debian 13**; the current policy is to enroll
+it **only after Secure Boot is enabled**, using a PCR 7 binding
+(`clevis luks bind … tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'`). An earlier no-PCR binding
+(`tpm2 '{}'`) was confirmed working on 2026-11-03 but is superseded. The binding is per
+machine, not an image change. The full procedure, verification, and rollback are in
+[`research/tpm-unlock.md`](research/tpm-unlock.md). Multi-container/single-disk boot and the
 passphrase/dropbear fallbacks still need to be recorded across the fleet.
 
 ## The bugs booting a stamped image found
@@ -383,7 +386,7 @@ local cache cannot.
 | Server class end to end | Only the mini profile has been stamped and booted. mdadm RAID1 `/boot`, raidz topologies, and the zram path are exercised only by the loop-disk smoke test. |
 | `smoke-stamp.sh` status | It was 14/14 **before** `stage_finish` and the crypttab-UUID change landed, and has not been green since — the VM rebooted mid-run twice. Its assertions have been updated for the new `stage_verify` stage and the root-dataset layout, plus new ones for `grub.cfg`, `systemd-cryptsetup` and zram, but it has not been re-run to green. See `remaining.md` §5.1 and §5.2. |
 | Cache speedup | The 890 MB cache is populated; the second-build speedup has not been measured. |
-| TPM2 fleet breadth | The no-PCR binding is confirmed; multi-container/single-disk boot, passphrase/dropbear fallback, and kernel updates are not yet recorded across the fleet. See [TPM2 unlock](#tpm2-unlock) and [`research/tpm-unlock.md`](research/tpm-unlock.md). |
+| TPM2 fleet breadth | Clevis TPM2 unlock is confirmed, but enrollment is only done with Secure Boot enabled and PCR 7; multi-container/single-disk boot, passphrase/dropbear fallback, and kernel updates are not yet recorded across the fleet. See [TPM2 unlock](#tpm2-unlock) and [`research/tpm-unlock.md`](research/tpm-unlock.md). |
 | Secure Boot | Off and not yet validated end to end. DKMS already auto-signs `zfs.ko` with `/var/lib/dkms/mok.{key,pub}`; the remaining work is per-machine MOK enrollment and testing. See [Secure Boot](#secure-boot). |
 
 ## Secure Boot
@@ -414,8 +417,9 @@ tested feature yet.
   **not** regenerate it. Before relying on Secure Boot across a fleet, give each machine its
   own MOK key (or deliberately use a fleet key) and re-sign the ZFS modules before
   enrollment.
-- TPM2 unlock still uses a no-PCR Clevis binding. After Secure Boot is enabled and stable,
-  rebind with PCR 7; see [`research/tpm-unlock.md`](research/tpm-unlock.md).
+- TPM2 unlock is only enrolled **after Secure Boot is enabled**, using a PCR 7 Clevis
+  binding; the earlier no-PCR binding is not used. See [TPM2 unlock](#tpm2-unlock) and
+  [`research/tpm-unlock.md`](research/tpm-unlock.md).
 
 **Expected manual enablement (per machine, untested)**
 
@@ -448,12 +452,15 @@ tested feature yet.
    disableable in firmware and a recovery medium available.
 5. Firmware that does not trust the Microsoft UEFI CA/shim must enroll Debian's key (or your
    own custom keys) in firmware instead of relying only on MOK.
+6. Only after Secure Boot is verified enabled, continue with
+   [TPM2 unlock](#tpm2-unlock) using a PCR 7 binding.
 
 ## TPM2 unlock
 
-TPM2 auto-unlock uses **Clevis with no PCR policy** (`tpm2 '{}'`) on the LUKS2 pool
-containers. It is confirmed working on Debian 13 with the stock `initramfs-tools` stack, but
-binding is **per machine** and is not automated by `zfs-stamp.sh`.
+TPM2 auto-unlock uses **Clevis with PCR 7** (`tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'`)
+on the LUKS2 pool containers. **Secure Boot must be enabled before enrolling TPM2**; do not
+bind a machine while Secure Boot is off. The binding is **per machine** and is not automated
+by `zfs-stamp.sh`.
 
 **How it works**
 
@@ -473,17 +480,17 @@ binding is **per machine** and is not automated by `zfs-stamp.sh`.
   `tpm2-device=` in `crypttab` ([Debian #1137437](https://bugs.debian.org/1137437)), so
   enrollment succeeds but boot still prompts.
 
-**Why no PCR**
+**Prerequisite: Secure Boot + PCR 7**
 
-`tpm2 '{}'` seals the key to the TPM with no PCR policy. This is deliberate:
-
-- Secure Boot is off, so PCR 7 would not stop another OS from booting and would mainly add a
-  failure mode when firmware policy changes.
-- No-PCR is unaffected by firmware updates that change PCR values.
-- The threat model is **disk theft**, not whole-machine evil-maid attacks. A thief with the
-  machine and its TPM can boot it and unlock.
-- After Secure Boot + MOK is enabled and stable, rebind with PCR 7; see
-  [`research/tpm-unlock.md`](research/tpm-unlock.md).
+- Enroll TPM2 only after Secure Boot is enabled and verified (`mokutil --sb-state` reports
+  `SecureBoot enabled`, and the signed `zfs` module loads).
+- The binding uses PCR 7, which measures the Secure Boot policy/state. An earlier no-PCR
+  binding (`tpm2 '{}'`) was confirmed working on 2026-11-03, but it is superseded: TPM2
+  enrollment is not done with Secure Boot off.
+- PCR 7 changes when Secure Boot or firmware policy changes. Repair with `clevis luks regen`
+  or unbind/rebind; the passphrase and dropbear fallbacks remain available.
+- PCR 7 binds unlock to the Secure Boot state, not to the full booted OS. Keep the passphrase
+  keyslot and dropbear recovery path.
 
 Raspberry Pi/arm64 has no TPM2 path; do not enroll Pi machines.
 
@@ -492,6 +499,10 @@ Raspberry Pi/arm64 has no TPM2 path; do not enroll Pi machines.
 Run before touching LUKS:
 
 ```sh
+# Secure Boot must already be enabled and the signed module must load:
+mokutil --sb-state                            # expect "SecureBoot enabled"
+modinfo zfs | grep -E '^(signer|sig_key|sig_hashalgo)'
+
 # TPM2 present and usable?
 cat /sys/class/tpm/tpm0/tpm_version_major    # expect 2
 ls -l /dev/tpmrm0
@@ -508,7 +519,8 @@ cryptsetup luksHeaderBackup /dev/disk/by-uuid/<uuid> \
 chmod 600 /root/luks-header-<host>-<disk>.img
 ```
 
-If the TPM is absent, TPM 1.2, or owner auth is set, skip the machine.
+Do not proceed if Secure Boot is disabled. If the TPM is absent, TPM 1.2, or owner auth is
+set, skip the machine.
 
 **Enroll**
 
@@ -523,14 +535,14 @@ mapfile -t devs < <(
 for dev in "${devs[@]}"; do
   [ -b "$dev" ] || { echo "skip missing $dev"; continue; }
   echo "== $dev"
-  sudo clevis luks bind -d "$dev" tpm2 '{}'
+  sudo clevis luks bind -d "$dev" tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'
 done
 ```
 
 A multi-disk server needs a binding on **every** pool container, because each disk must be
 able to boot alone. For a root-only keyfile instead of an interactive passphrase, use
-`clevis luks bind -d "$dev" -k /root/luks.key tpm2 '{}'`; keep the keyfile mode `0600`, never
-on the carrier, and remove it after enrollment.
+`clevis luks bind -d "$dev" -k /root/luks.key tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'`;
+keep the keyfile mode `0600`, never on the carrier, and remove it after enrollment.
 
 Existing LUKS keys must remain untouched. If a container has no free keyslot, stop and
 investigate; do not overwrite or delete an existing keyslot to make room. Record the keyslot
@@ -581,9 +593,10 @@ is optional; if done, regenerate the initramfs with `update-initramfs -u -k all`
 
 - **Kernel/initramfs update:** `apt` regenerates the initramfs with the hook; re-check
   `lsinitramfs` after the first update on a new kernel series.
-- **Firmware update:** no action with no PCR. If the TPM was cleared or the motherboard
-  replaced, boot with the passphrase and rebind with `clevis luks regen -d DEV -s SLOT` or
-  unbind/rebind.
+- **Firmware / Secure Boot change:** PCR 7 changes with the Secure Boot policy/state. If the
+  firmware, Secure Boot state, or TPM changes (including a cleared TPM or replaced
+  motherboard), boot with the passphrase and repair with `clevis luks regen -d DEV -s SLOT`
+  or unbind/rebind.
 - **Disk replacement:** bind the new container after stamping; each disk needs its own
   binding.
 - **Passphrase rotation:** `cryptsetup luksChangeKey` on the passphrase slot; the TPM
@@ -610,8 +623,9 @@ kernel updates, and unbind/unbound-token recovery. Full runbook, sources, and kn
 - **Hibernation is disabled four ways**: `nohibernate`, `sleep.conf.d`, masked units, and the
   absence of any resumable swap image.
 - **dropbear unlock is interactive; Clevis-TPM2 is the fix.** Every unattended reboot otherwise
-  needs a human. A no-PCR Clevis TPM2 binding (`tpm2 '{}'`) is confirmed working; the passphrase
-  and dropbear remain fallbacks. See [`research/tpm-unlock.md`](research/tpm-unlock.md).
+  needs a human. Clevis TPM2 with Secure Boot + PCR 7 is the path; TPM2 enrollment is only
+  done after Secure Boot is enabled. The passphrase and dropbear remain fallbacks. See
+  [`research/tpm-unlock.md`](research/tpm-unlock.md).
 - **Time sync is baked into the image, not assumed.** `systemd-timesyncd` (Debian-pool
   defaults, zero config) + `fake-hwclock`. The Pi 4 has no battery RTC: without these the
   clock froze at image-build date after every boot (observed on the first stamped Pi;

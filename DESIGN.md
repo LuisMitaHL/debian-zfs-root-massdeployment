@@ -247,15 +247,17 @@ rpool/home                  separate, preserved across re-stamps
   Port 22 stays the real sshd's; 2222 is unambiguously "unlock me".
 - **Unlock (confirmed):** `clevis luks bind` adds a TPM2 keyslot **without re-encrypting**.
   `clevis-initramfs` hooks `initramfs-tools` on trixie, so this is a keyslot migration, not a
-  reinstall. The confirmed working binding is **no PCR** (`tpm2 '{}'`); see
+  reinstall. TPM2 enrollment is only done when Secure Boot is enabled, using PCR 7
+  (`tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'`). An earlier no-PCR binding (`tpm2 '{}'`)
+  was confirmed working (2026-11-03) but is superseded; see
   [`research/tpm-unlock.md`](research/tpm-unlock.md). The existing passphrase keyslot is the
   fallback; a Shamir keyslot is only needed if Tang is added later.
 
 **Accepted operational cost:** dropbear is remote-**interactive**, not automatic. **Every**
 reboot without TPM unlock — including an unattended reboot after a power event — stops in the
 initramfs until a human connects. With no OOB management, a power blip on a remote mini PC is
-an outage until someone SSHes in. The no-PCR Clevis TPM2 binding removes that dependency on
-machines with a TPM2; dropbear remains the fallback.
+an outage until someone SSHes in. The Clevis TPM2 binding (Secure Boot + PCR 7) removes that
+dependency on machines with a TPM2; dropbear remains the fallback.
 
 **Requirements:**
 
@@ -480,9 +482,12 @@ Secure Boot is **OFF** now, deliberately. The future path is additive:
    signed `zfs.ko`/`spl.ko` at build time. So the remaining work is not signing but
    **enrollment**: `mokutil --import /var/lib/dkms/mok.pub`, then one interactive confirmation
    at the next reboot, per machine. That interactive step is the whole reason this is deferred.
-3. TPM unlock: **confirmed** with a no-PCR Clevis binding (`tpm2 '{}'`) on the existing LUKS2
-   volumes, with no re-encryption. After Secure Boot is enabled and stable, rebind with PCR 7.
-   Procedure and rollback: [`research/tpm-unlock.md`](research/tpm-unlock.md).
+3. TPM unlock: Clevis adds a keyslot on the existing LUKS2 volumes with no re-encryption.
+   **Enroll TPM2 only after Secure Boot is enabled and verified**, then bind with PCR 7
+   (`tpm2 '{"pcr_bank":"sha256","pcr_ids":"7"}'`). An earlier no-PCR binding (`tpm2 '{}'`)
+   was confirmed working on 2026-11-03 but is superseded. Secure Boot enablement is therefore
+   the prerequisite for TPM2 enrollment. Procedure and rollback:
+   [`research/tpm-unlock.md`](research/tpm-unlock.md).
 
 ## 14. Verification / acceptance gate
 
@@ -500,9 +505,9 @@ Do not trust the pipeline until a freshly stamped machine passes all of this:
   erroring — check `journalctl -b | grep -i zram`.
 - dropbear unlock reachable at the machine's known address, port 2222
   (`ssh -p 2222 root@<addr>`); `cryptroot-unlock` succeeds.
-- **If a TPM2 is present and enrolled:** the no-PCR Clevis binding unlocks at boot, and the
-  passphrase prompt plus dropbear port 2222 remain available. Procedure:
-  [`research/tpm-unlock.md`](research/tpm-unlock.md).
+- **If a TPM2 is present and enrolled (only after Secure Boot is enabled):** the PCR 7
+  Clevis binding unlocks at boot, and the passphrase prompt plus dropbear port 2222 remain
+  available. Procedure: [`research/tpm-unlock.md`](research/tpm-unlock.md).
 - **No hibernation:** `cat /sys/power/disk` / `state` behaviour consistent with `nohibernate`;
   `systemctl status hibernate.target` masked; `AllowHibernation=no` present.
 - **Identity is unique:** two machines stamped from the same image have different
@@ -521,14 +526,14 @@ Do not trust the pipeline until a freshly stamped machine passes all of this:
 | backports 2.4.4 accepted only 2026-09-12 | young package | monitor; older bpo versions remain in the pool if a pin is needed |
 | Stock trixie media cannot import the pools | no rescue with a plain ISO | all media carry backports ZFS; `zpool upgrade` treated as a fleet-wide change |
 | Installer ZFS newer than target ZFS | un-importable pool, unrecoverable | build the live image from backports so live == target; re-introduce a compat pin if that ever changes |
-| dropbear = human at every boot | unattended reboots are outages | no-PCR Clevis TPM2 confirmed; dropbear/passphrase remain fallbacks |
+| dropbear = human at every boot | unattended reboots are outages | Clevis TPM2 with Secure Boot + PCR 7; dropbear/passphrase remain fallbacks |
 | `/boot` outside the pool | rollback needs a matching kernel | retain 2–3 kernels; `update-initramfs` after rollback |
 | mdadm RAID1 `/boot` | silent degradation | monitoring + alerting, not `/proc/mdstat` |
 | zram + ZFS ARC contend for RAM | memory pressure / OOM | size zram against ARC (`zfs_arc_max`) deliberately |
 | `systemd-cryptsetup` is only a Recommends of systemd | `/etc/crypttab` inert; ~90 s boot stall; no ephemeral swap | installed explicitly and asserted by `stage_verify` |
 | Forgetting `update-grub` | target has no GRUB menu and never boots, while stamping reports success | `stage_verify` refuses to pass without a valid `grub.cfg` |
 | Hibernation re-enabled by a stray unit | violates a hard requirement | `nohibernate` + sleep.conf + masked units + no swap image |
-| TPM2 rollout breadth | no-PCR unlock confirmed, but multi-container/single-disk boot, fallback paths, and kernel updates are not yet recorded fleet-wide | follow the checklist in [`research/tpm-unlock.md`](research/tpm-unlock.md) |
+| TPM2 rollout breadth | Clevis TPM2 unlock confirmed, but enrollment requires Secure Boot + PCR 7; multi-container/single-disk boot, fallback paths, and kernel updates are not yet recorded fleet-wide | follow the checklist in [`research/tpm-unlock.md`](research/tpm-unlock.md) |
 
 ## 16. Sources
 
