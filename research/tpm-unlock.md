@@ -56,6 +56,11 @@ PCR 7 changes when the Secure Boot policy changes; repair with `clevis luks rege
 TPM binding must be repeated for **every disk** that has a pool LUKS container. On a
 multi-disk server each disk must boot alone, so each container needs its own binding.
 
+**Enrollment must not touch existing LUKS keys.** `clevis luks bind` must only add a new
+keyslot and token; the existing passphrase/keyfile keyslots and the LUKS master key must
+remain unchanged. Never remove or overwrite an existing keyslot to make room. Back up the
+header first and compare `cryptsetup luksDump` keyslots before and after binding.
+
 ## Preflight
 
 Run before touching LUKS:

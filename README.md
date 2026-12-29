@@ -460,6 +460,10 @@ binding is **per machine** and is not automated by `zfs-stamp.sh`.
 - `clevis luks bind` adds one LUKS2 keyslot and one Clevis token per pool container. It does
   not re-encrypt anything: the LUKS master key, cipher, and existing passphrase keyslot stay
   untouched.
+- **Enrollment must be additive only.** It must not modify, replace, or remove any existing
+  LUKS keyslot or the master key. Do not run `cryptsetup luksKillSlot`, `luksChangeKey`, or
+  `luksErase` as part of enrollment. Back up the header first, record the existing keyslots,
+  and confirm they are unchanged afterward.
 - There are no boot-chain changes. Clevis uses the `initramfs` option already present on the
   pool's `crypttab` entries and its own `clevis-initramfs` hook.
 - The passphrase prompt and dropbear on port 2222 remain valid fallbacks.
@@ -527,6 +531,10 @@ A multi-disk server needs a binding on **every** pool container, because each di
 able to boot alone. For a root-only keyfile instead of an interactive passphrase, use
 `clevis luks bind -d "$dev" -k /root/luks.key tpm2 '{}'`; keep the keyfile mode `0600`, never
 on the carrier, and remove it after enrollment.
+
+Existing LUKS keys must remain untouched. If a container has no free keyslot, stop and
+investigate; do not overwrite or delete an existing keyslot to make room. Record the keyslot
+table before binding and compare it afterward (`cryptsetup luksDump "$dev"`).
 
 **Verify before rebooting**
 
